@@ -75,25 +75,32 @@ def record_fuzzer_bug(source, raw_request):
         LOGGER.info('[-] record_fuzzer_bug except: {}'.format(e))
 
 
-def write_progress(start_time, max_time, attempted, agent, current=None):
+def write_progress(start_time, max_time, attempted, agent, current=None, phase='eval',
+                   extra=None, cover_info=None, cover_error=None):
     """周期性把结构化进度写入 PROGRESS_FILE（Web 系统轮询读取），≥2s 节流，原子写；
-    同时 ≥10s 写一次操作覆盖快照 COVERAGE_FILE。"""
+    同时 ≥10s 写一次操作覆盖快照 COVERAGE_FILE。
+    训练模式下 cover_info/cover_error 每 episode 会被 env_step 清零，因此训练循环维护
+    跨 episode 的累计计数并通过 cover_info/cover_error 参数传入（eval 模式不传，用 agent 自身）。"""
     now = time.time()
     if now - _progress_last_ts[0] < 2.0:
         return
     _progress_last_ts[0] = now
+    ci = cover_info if cover_info is not None else agent.cover_info
+    ce = cover_error if cover_error is not None else agent.cover_error
     data = {
-        'phase': 'eval',
+        'phase': phase,
         'elapsed': round(now - start_time, 1),
         'max_time': max_time,
         'attempted': attempted,
         'total_operations': len(agent.h_nodes),
-        'covered_operations': sum(1 for c in agent.cover_info if c > 0),
-        'success_count_2xx': sum(agent.cover_info),
-        'bug_count_5xx': sum(agent.cover_error),
+        'covered_operations': sum(1 for c in ci if c > 0),
+        'success_count_2xx': sum(ci),
+        'bug_count_5xx': sum(ce),
         'current_request': current or {},
         'updated_at': datetime.utcnow().isoformat() + 'Z',
     }
+    if extra:
+        data.update(extra)
     try:
         tmp_path = PROGRESS_FILE + '.tmp'
         with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -111,8 +118,8 @@ def write_progress(start_time, max_time, attempted, agent, current=None):
                     'op_id': op_id,
                     'method': api_info.get('method'),
                     'path': api_info.get('path'),
-                    'success_count': agent.cover_info[op_id] if op_id < len(agent.cover_info) else 0,
-                    'error_count': agent.cover_error[op_id] if op_id < len(agent.cover_error) else 0,
+                    'success_count': ci[op_id] if op_id < len(ci) else 0,
+                    'error_count': ce[op_id] if op_id < len(ce) else 0,
                 })
             tmp_path = COVERAGE_FILE + '.tmp'
             with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -1684,6 +1691,10 @@ if __name__ == '__main__':
     parser.add_argument("--ab_type", type=str, default='')
     parser.add_argument("--model_path", type=str, default='')
     parser.add_argument("--base_url", type=str, default='')
+    parser.add_argument("--mode", type=str, default='', choices=['', 'train', 'eval'],
+                        help='train=边测试边训练（在线 RL，DeepREST 式）；eval=仅评估+模糊测试。'
+                             '缺省时按旧语义推断：传了 --model_path 为 eval，否则为 train。'
+                             'train 模式下若传 --model_path 则热启动继续训练。')
 
     args = parser.parse_args()
 
@@ -1694,6 +1705,7 @@ if __name__ == '__main__':
     ab_type = args.ab_type
     model_path = args.model_path
     base_url = args.base_url
+    run_mode = args.mode or ('eval' if model_path else 'train')
 
 
     tmp_dir = './tmp'
@@ -1767,7 +1779,7 @@ if __name__ == '__main__':
     ).to(device)
 
 
-    if model_path:
+    if run_mode == 'eval':
         # 加载模型
         checkpoint = torch.load(model_path, map_location=device)
         agent.load_state_dict(checkpoint["agent_state_dict"])
@@ -1823,6 +1835,16 @@ if __name__ == '__main__':
 
         optimizer = optim.Adam(agent.parameters(), lr=1e-4, eps=1e-5)
 
+        # 热启动：train 模式下传了 --model_path 则加载已有 checkpoint 继续训练
+        episode = 1
+        if model_path:
+            warm_ckpt = torch.load(model_path, map_location=device)
+            agent.load_state_dict(warm_ckpt["agent_state_dict"])
+            if warm_ckpt.get("optimizer_state_dict"):
+                optimizer.load_state_dict(warm_ckpt["optimizer_state_dict"])
+            episode = int(warm_ckpt.get("episode", 0)) + 1
+            LOGGER.info("warm start from {}: resume at episode {}".format(model_path, episode))
+
         # start
         next_obs = agent.env_reset()
         next_done = torch.tensor(0.0, device=device)
@@ -1832,7 +1854,14 @@ if __name__ == '__main__':
         )  # hidden and cell states (see https://youtu.be/8HyCNIVRbSU)
 
         start_time = time.time()
-        episode = 1
+        attempted = 0
+        # Web 集成：跨 episode 的累计覆盖计数（agent.cover_info 每 episode 被 env_step 清零）
+        train_cover_info = [0] * len(h_nodes)
+        train_cover_error = [0] * len(h_nodes)
+        # 最近一次 PPO 更新的指标（供 write_progress 展示；更新前为 None）
+        last_pg_loss = None
+        last_v_loss = None
+        last_entropy = None
         while time.time() - start_time < max_time:
             # ALGO Logic: Storage setup
             obs = torch.zeros((num_steps, obs_dim), device=device)
@@ -1882,6 +1911,31 @@ if __name__ == '__main__':
                     # 提交到线程池，不阻塞主程序
                     executor.submit(run_fuzzer_in_thread, raw_request)
                     executor.submit(run_c_fuzzer_in_thread, raw_request)
+
+                # Web 集成：维护跨 episode 的累计覆盖并输出结构化进度（内部 ≥2s 节流）
+                attempted += 1
+                sc = getattr(agent, 'last_status_code', None)
+                if isinstance(sc, int):
+                    if 200 <= sc < 300:
+                        train_cover_info[action_id] += 1
+                    elif sc >= 500:
+                        train_cover_error[action_id] += 1
+                api_info = agent.id_obj_map.get(action_id, {})
+                write_progress(start_time, max_time, attempted, agent, phase='train',
+                               current={
+                                   'action_id': action_id,
+                                   'method': api_info.get('method', ''),
+                                   'path': api_info.get('path', ''),
+                                   'status_code': sc,
+                               },
+                               cover_info=train_cover_info, cover_error=train_cover_error,
+                               extra={
+                                   'episode': episode,
+                                   'policy_loss': last_pg_loss,
+                                   'value_loss': last_v_loss,
+                                   'entropy': last_entropy,
+                                   'episodic_return': agent.episodic_return,
+                               })
 
                 rewards[step] = torch.tensor(reward).to(device).view(-1)
                 next_obs = torch.Tensor(next_obs).to(device)
@@ -2205,6 +2259,11 @@ if __name__ == '__main__':
             avg_old_approx_kl = np.mean(epoch_old_approx_kls) if epoch_old_approx_kls else 0
             avg_approx_kl = np.mean(epoch_approx_kls) if epoch_approx_kls else 0
 
+            # Web 集成：供下一 episode 的 write_progress 展示
+            last_pg_loss = float(avg_pg_loss)
+            last_v_loss = float(avg_v_loss)
+            last_entropy = float(avg_entropy_loss)
+
             # 在分mini_batch的情况下，b_returns和b_values已经是截取后的数据
             y_pred, y_true = b_values.cpu().numpy(), b_returns.cpu().numpy() 
             var_y = np.var(y_true)
@@ -2224,6 +2283,12 @@ if __name__ == '__main__':
             LOGGER.info("[episode {}] explained_var: {:.6f}".format(episode, explained_var))
 
             # === 保存模型===
+            # 每 episode 保存一份 latest（供 Web 端随时取用/下载，文件名固定覆盖写）
+            torch.save({
+                "agent_state_dict": agent.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "episode": episode
+            }, os.path.join(save_dir, "sappo_latest.pt"))
             if episode % 20 == 0:
                 ckpt_path = os.path.join(save_dir, f"sappo_ep{episode}.pt")
                 torch.save({
