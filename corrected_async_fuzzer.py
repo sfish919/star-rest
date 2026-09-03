@@ -2,6 +2,7 @@
 import aiohttp
 import asyncio
 import json
+import os
 import random
 import string
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
@@ -274,6 +275,7 @@ def build_raw_from_req(req):
 
 async def async_batch_send(reqs, output_dir, concurrency=50):
     out = {"2xx": [], "4xx": [], "5xx": []}
+    os.makedirs(output_dir, exist_ok=True)
     connector = aiohttp.TCPConnector(limit=concurrency)
     timeout = aiohttp.ClientTimeout(total=None)  # we use per-request timeout
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
@@ -304,7 +306,7 @@ async def c_fuzz_http_request_async(raw_request: str, output_dir, concurrency=50
     if not mutated:
         mutated = [make_request_obj(base)]
     # send them asynchronously
-    return await async_batch_send(mutated, concurrency=concurrency)
+    return await async_batch_send(mutated, output_dir=output_dir, concurrency=concurrency)
 
 # ---------------- example usage ----------------
 

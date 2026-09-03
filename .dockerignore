@@ -1,0 +1,14 @@
+# 构建上下文 = star-rest/ 目录，排除无关大文件与目录
+.git
+__pycache__
+.python-version
+phpcov
+apis.guru
+oas
+glove.6B.50d.txt
+*.md
+*.log
+tmp
+sappo_checkpoints
+mlp_models/*.pth
+gcn_models/*.pth

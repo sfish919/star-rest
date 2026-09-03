@@ -43,24 +43,98 @@ MAIN_URL = ''
 EPISODE_LENGTH_MULTIPLIER = 20
 PPO_MINIBATCH = 64
 
+# ---------------- Web 系统集成：结构化进度 / bug 输出 ----------------
+# 容器内 WORKDIR=/data，以下默认值即落在任务目录；也可用环境变量覆盖
+PROGRESS_FILE = os.environ.get('PROGRESS_FILE', './progress.json')
+COVERAGE_FILE = os.environ.get('COVERAGE_FILE', './coverage.json')
+BUGS_FILE = os.environ.get('BUGS_FILE', './bugs.jsonl')            # 主 RL 进程写（单线程，无需锁）
+FUZZER_BUGS_FILE = os.environ.get('FUZZER_BUGS_FILE', './bugs_fuzzer.jsonl')  # fuzzer 线程写（独立文件，零锁）
+
+_progress_last_ts = [0.0]
+_coverage_last_ts = [0.0]
+
+
+def _append_jsonl(file_path, obj):
+    try:
+        with open(file_path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+    except Exception as e:
+        LOGGER.info('[-] _append_jsonl except: {}'.format(e))
+
+
+def record_fuzzer_bug(source, raw_request):
+    """fuzzer 线程回传触发 5xx 的变异请求"""
+    try:
+        _append_jsonl(FUZZER_BUGS_FILE, {
+            'source': source,
+            'md5': str_to_md5(raw_request),
+            'status_code': None,
+            'raw_request': raw_request,
+        })
+    except Exception as e:
+        LOGGER.info('[-] record_fuzzer_bug except: {}'.format(e))
+
+
+def write_progress(start_time, max_time, attempted, agent, current=None):
+    """周期性把结构化进度写入 PROGRESS_FILE（Web 系统轮询读取），≥2s 节流，原子写；
+    同时 ≥10s 写一次操作覆盖快照 COVERAGE_FILE。"""
+    now = time.time()
+    if now - _progress_last_ts[0] < 2.0:
+        return
+    _progress_last_ts[0] = now
+    data = {
+        'phase': 'eval',
+        'elapsed': round(now - start_time, 1),
+        'max_time': max_time,
+        'attempted': attempted,
+        'total_operations': len(agent.h_nodes),
+        'covered_operations': sum(1 for c in agent.cover_info if c > 0),
+        'success_count_2xx': sum(agent.cover_info),
+        'bug_count_5xx': sum(agent.cover_error),
+        'current_request': current or {},
+        'updated_at': datetime.utcnow().isoformat() + 'Z',
+    }
+    try:
+        tmp_path = PROGRESS_FILE + '.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        os.replace(tmp_path, PROGRESS_FILE)
+    except Exception as e:
+        LOGGER.info('[-] write_progress except: {}'.format(e))
+
+    if now - _coverage_last_ts[0] >= 10.0:
+        _coverage_last_ts[0] = now
+        try:
+            rows = []
+            for op_id, api_info in agent.id_obj_map.items():
+                rows.append({
+                    'op_id': op_id,
+                    'method': api_info.get('method'),
+                    'path': api_info.get('path'),
+                    'success_count': agent.cover_info[op_id] if op_id < len(agent.cover_info) else 0,
+                    'error_count': agent.cover_error[op_id] if op_id < len(agent.cover_error) else 0,
+                })
+            tmp_path = COVERAGE_FILE + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(rows, f)
+            os.replace(tmp_path, COVERAGE_FILE)
+        except Exception as e:
+            LOGGER.info('[-] write_coverage except: {}'.format(e))
+
+
 def run_fuzzer_in_thread(example_raw):
     """线程池任务：在线程内执行异步 fuzz"""
-    #print(f"[THREAD {threading.get_ident()}] Start fuzz")
-    result = asyncio.run(fuzz_http_request_async(example_raw, output_dir='./tmp', concurrency=20))
-    #print(f"[THREAD {threading.get_ident()}] Done fuzz: "
-    #      f"2xx={len(result['2xx'])}, "
-    #      f"4xx={len(result['4xx'])}, "
-    #      f"5xx={len(result['5xx'])}")
+    # 注意：fuzz_http_request_async 签名没有 output_dir 参数，5xx 结果在返回值 result["5xx"] 中
+    result = asyncio.run(fuzz_http_request_async(example_raw, concurrency=20))
+    for raw in result.get('5xx', []):
+        record_fuzzer_bug('fuzzer_a', raw)
     return result
 
 def run_c_fuzzer_in_thread(example_raw):
     """线程池任务：在线程内执行异步 fuzz"""
-    #print(f"[THREAD {threading.get_ident()}] Start fuzz")
     result = asyncio.run(c_fuzz_http_request_async(example_raw, output_dir='./tmp', concurrency=20))
-    #print(f"[THREAD {threading.get_ident()}] Done fuzz: "
-    #      f"2xx={len(result['2xx'])}, "
-    #      f"4xx={len(result['4xx'])}, "
-    #      f"5xx={len(result['5xx'])}")
+    for raw in result.get('5xx', []):
+        record_fuzzer_bug('fuzzer_b', raw)
     return result
 
 # ------------------------------------------------------------------------------------------------------------------------------
@@ -1477,6 +1551,9 @@ class SAPPO_Agent(nn.Module):
             resp_json = {}
             response = None
 
+        # Web 集成：暂存本次状态码供外层进度输出使用（不改返回值签名）
+        self.last_status_code = status_code
+
         LOGGER.info('[env_step] action_id: {}, {} {} {}'.format(int(action_id), method, path, status_code))
 
         is_already_covered = self.cover_info[action_id] > 0
@@ -1525,6 +1602,16 @@ class SAPPO_Agent(nn.Module):
                             file_name = str_to_md5(raw)
                             with open('./tmp/{}'.format(file_name), 'w') as f:
                                 f.write(raw)
+                            # Web 集成：结构化 bug 记录（主进程单线程写，无需加锁）
+                            _append_jsonl(BUGS_FILE, {
+                                'source': 'sappo',
+                                'md5': file_name,
+                                'status_code': status_code,
+                                'action_id': int(action_id),
+                                'method': method.upper(),
+                                'url': url,
+                                'raw_request': raw,
+                            })
                         except:
                             pass
                     else:
@@ -1596,6 +1683,7 @@ if __name__ == '__main__':
     parser.add_argument("--max_time", type=int, default=3600)
     parser.add_argument("--ab_type", type=str, default='')
     parser.add_argument("--model_path", type=str, default='')
+    parser.add_argument("--base_url", type=str, default='')
 
     args = parser.parse_args()
 
@@ -1605,6 +1693,7 @@ if __name__ == '__main__':
     max_time = args.max_time
     ab_type = args.ab_type
     model_path = args.model_path
+    base_url = args.base_url
 
 
     tmp_dir = './tmp'
@@ -1621,6 +1710,10 @@ if __name__ == '__main__':
     # === 加载 OAS 文档并建图 ===
     with open(oas_file, "r") as f:
         oas = json.load(f)
+
+    # Web 集成：覆盖目标服务地址（建图前改写 servers，MAIN_URL 随之生效）
+    if base_url:
+        oas["servers"] = [{"url": base_url}]
 
     # 建图
     G, id_obj_map, request_params_dict, all_param_dict, string_list, request_body_type_dict = build_operation_dependency_graph(oas, embedding_model)
@@ -1689,6 +1782,7 @@ if __name__ == '__main__':
         )  # hidden and cell states (see https://youtu.be/8HyCNIVRbSU)
 
         start_time = time.time()
+        attempted = 0
         while time.time() - start_time < max_time:
             with torch.no_grad():
                 action, logprob, _, value, next_lstm_state, param_dict, param_info = agent.get_action_and_value(next_obs, next_lstm_state, next_done, is_training=False)
@@ -1699,6 +1793,16 @@ if __name__ == '__main__':
                     # 提交到线程池，不阻塞主程序
                     executor.submit(run_fuzzer_in_thread, raw_request)
                     executor.submit(run_c_fuzzer_in_thread, raw_request)
+
+                # Web 集成：输出结构化进度（内部 ≥2s 节流）
+                attempted += 1
+                api_info = agent.id_obj_map.get(action_id, {})
+                write_progress(start_time, max_time, attempted, agent, current={
+                    'action_id': action_id,
+                    'method': api_info.get('method', ''),
+                    'path': api_info.get('path', ''),
+                    'status_code': getattr(agent, 'last_status_code', None),
+                })
 
                 next_obs = torch.Tensor(next_obs).to(device)
                 next_done = torch.tensor(done, dtype=torch.float32).to(device)
