@@ -251,6 +251,13 @@ async def send_single(session, req, timeout=20):
             status = resp.status
             # we return the raw-request-like string as in previous requirement
             raw = build_raw_from_req(req)
+            if 500 <= status < 600:
+                # 5xx 时附带响应体（截断），供 Web 系统记录缺陷证据
+                try:
+                    body = (await resp.text())[:4096]
+                except Exception:
+                    body = ""
+                return {"status": status, "raw": raw, "response_body": body}
             return status, raw
     except asyncio.TimeoutError:
         return 408, build_raw_from_req(req)
@@ -282,11 +289,15 @@ async def async_batch_send(reqs, output_dir, concurrency=50):
         tasks = [send_single(session, r) for r in reqs]
         # gather in batches to not explode memory for very large lists
         results = await asyncio.gather(*tasks)
-        for status, raw in results:
+        for item in results:
+            if isinstance(item, dict):
+                status, raw = item["status"], item["raw"]
+            else:
+                status, raw = item
             if 200 <= status < 300:
                 out["2xx"].append(raw)
             elif 500 <= status < 600:
-                out["5xx"].append(raw)
+                out["5xx"].append(item)
                 file_name = str_to_md5(raw)
                 try:
                     with open('{}/{}'.format(output_dir, file_name), 'w') as f:

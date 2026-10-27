@@ -62,15 +62,27 @@ def _append_jsonl(file_path, obj):
         LOGGER.info('[-] _append_jsonl except: {}'.format(e))
 
 
-def record_fuzzer_bug(source, raw_request):
-    """fuzzer 线程回传触发 5xx 的变异请求"""
+def record_fuzzer_bug(source, item):
+    """fuzzer 线程回传触发 5xx 的变异请求。item 为原始请求字符串，
+    或 fuzzer 新版返回的 {'raw':..., 'status':..., 'response_body':...} 字典（含响应便于复现验证）。"""
     try:
-        _append_jsonl(FUZZER_BUGS_FILE, {
+        rec = {
             'source': source,
-            'md5': str_to_md5(raw_request),
+            'md5': None,
             'status_code': None,
-            'raw_request': raw_request,
-        })
+            'raw_request': None,
+            'response_headers': {},
+            'response_body': '',
+        }
+        if isinstance(item, dict):
+            rec['md5'] = str_to_md5(item.get('raw', ''))
+            rec['status_code'] = item.get('status')
+            rec['raw_request'] = item.get('raw', '')
+            rec['response_body'] = (item.get('response_body') or '')[:4096]
+        else:
+            rec['md5'] = str_to_md5(item)
+            rec['raw_request'] = item
+        _append_jsonl(FUZZER_BUGS_FILE, rec)
     except Exception as e:
         LOGGER.info('[-] record_fuzzer_bug except: {}'.format(e))
 
@@ -1609,7 +1621,12 @@ class SAPPO_Agent(nn.Module):
                             file_name = str_to_md5(raw)
                             with open('./tmp/{}'.format(file_name), 'w') as f:
                                 f.write(raw)
-                            # Web 集成：结构化 bug 记录（主进程单线程写，无需加锁）
+                            # Web 集成：结构化 bug 记录（主进程单线程写，无需加锁），含响应便于复现验证
+                            try:
+                                bug_resp_headers = dict(response.headers)
+                                bug_resp_body = response.text[:4096]
+                            except Exception:
+                                bug_resp_headers, bug_resp_body = {}, ''
                             _append_jsonl(BUGS_FILE, {
                                 'source': 'sappo',
                                 'md5': file_name,
@@ -1618,6 +1635,8 @@ class SAPPO_Agent(nn.Module):
                                 'method': method.upper(),
                                 'url': url,
                                 'raw_request': raw,
+                                'response_headers': bug_resp_headers,
+                                'response_body': bug_resp_body,
                             })
                         except:
                             pass

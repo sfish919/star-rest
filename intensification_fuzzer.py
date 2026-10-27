@@ -828,6 +828,13 @@ async def send_single(session, raw_request, timeout=20):
     try:
         async with session.request(parsed["method"], parsed["url"], headers=parsed["headers"], data=parsed["body"], timeout=timeout) as resp:
             status = resp.status
+            if 500 <= status < 600:
+                # 5xx 时附带响应体（截断），供 Web 系统记录缺陷证据
+                try:
+                    body = (await resp.text())[:4096]
+                except Exception:
+                    body = ""
+                return {"status": status, "raw": raw_request, "response_body": body}
             return status, raw_request
     except asyncio.TimeoutError:
         return 408, raw_request
@@ -841,11 +848,15 @@ async def async_batch_send(raw_requests, concurrency=50):
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         tasks = [send_single(session, r) for r in raw_requests]
         results = await asyncio.gather(*tasks)
-        for status, raw in results:
+        for item in results:
+            if isinstance(item, dict):
+                status, raw = item["status"], item["raw"]
+            else:
+                status, raw = item
             if 200 <= status < 300:
                 out["2xx"].append(raw)
             elif 500 <= status < 600:
-                out["5xx"].append(raw)
+                out["5xx"].append(item)
             else:
                 out["4xx"].append(raw)
     return out
