@@ -42,6 +42,7 @@ HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch', 'options']
 MAIN_URL = ''
 EPISODE_LENGTH_MULTIPLIER = 20
 PPO_MINIBATCH = 64
+NONE_TOKEN = "<NONE>"  # 字符串参数显式"不带该参数"哨兵；空串 '' 表示"带参数但值为空"
 
 # ---------------- Web 系统集成：结构化进度 / bug 输出 ----------------
 # 容器内 WORKDIR=/data，以下默认值即落在任务目录；也可用环境变量覆盖
@@ -280,6 +281,10 @@ def get_op_params(api_obj, components):
     for p in api_obj.get('parameters', []):
         p_name = p.get('name', '')
         p_in = p.get('in', 'query')
+        # 同名参数冲突时 path 优先：若已记录该名字的 path 版本，则跳过后续同名的 query/body/header
+        # （否则 dict 按名覆盖会把 path 版本冲掉，导致 URL 占位符 {id} 无法替换 → 401）
+        if p_name in request_params and request_params[p_name].get('in') == 'path' and p_in != 'path':
+            continue
         p_schema = p.get('schema', {})
         p_default = ''
         p_description = p.get('description', '')
@@ -387,6 +392,9 @@ def get_op_params(api_obj, components):
                     if not p_type or p_type == 'string':
                         p_type = 'integer'
 
+                # path 优先：body 里与 path 参数同名的字段不覆盖 path 版本
+                if p_name in request_params and request_params[p_name].get('in') == 'path':
+                    continue
                 request_params[p_name] = {
                     'type': p_type or 'string',
                     'in': p_in,
@@ -455,6 +463,9 @@ def get_op_params(api_obj, components):
                             if not p_type or p_type == 'string':
                                 p_type = 'integer'
 
+                        # path 优先：body 里与 path 参数同名的字段不覆盖 path 版本
+                        if p_name in request_params and request_params[p_name].get('in') == 'path':
+                            continue
                         request_params[p_name] = {
                             'type': p_type or 'string',
                             'in': p_in,
@@ -1166,40 +1177,52 @@ class SAPPO_Agent(nn.Module):
         self.param_actor_dict = {}
         self.param_dict = param_dict
 
+        # 纯 path 参数：该参数名在所有操作中的 in 位置都是 path（用于决定是否去掉空值头）
+        _in_locs = {}
+        for _op, _params in request_params_dict.items():
+            for _nm, _pi in _params.items():
+                _in_locs.setdefault(_nm, set()).add(_pi.get('in', ''))
+        self.path_only_params = {_nm for _nm, _locs in _in_locs.items() if _locs == {'path'}}
+
         # here
         for k, v in self.param_dict.items():
+            is_path = k in self.path_only_params  # path 参数：enum/boolean 不加空值头，string 保留复用头
             if v['type'].lower() == 'string':
                 format_key = is_format_param(k)
                 if format_key is not None:
-                    value_len = len(PARAM_CONFIG[format_key]) 
+                    value_len = len(PARAM_CONFIG[format_key])
                 else:
                     value_len = len(v['param_values']) if len(v['param_values']) > 0 else string_num
                 #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, value_len).to(self.device)
-                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, value_len + 1)).to(self.device)  # +1 是响应中的参数值
+                # 输出维度：value_len 个真实值 + (非 path)1 个 <NONE>(不带该参数) + 1 个复用响应值
+                none_head = 0 if is_path else 1
+                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, value_len + none_head + 1)).to(self.device)
             elif v['type'].lower() in ['integer', 'number']:
                 #self.param_actor_dict[k] = ContinueParamActor(state_action_param_dim).to(self.device)
                 self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2)).to(self.device)
             elif v['type'].lower() == 'enum':
                 #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, len(v['enum_list'])).to(self.device)
-                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, len(v['enum_list']) + 1)).to(self.device)  # +1 是不带该参数
+                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, len(v['enum_list']) + (0 if is_path else 1))).to(self.device)  # +1 是不带该参数（path 参数无空值头）
             elif v['type'].lower() == 'boolean':
                 #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, 2).to(self.device)
-                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2 + 1)).to(self.device)  # +1 是不带该参数
+                self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2 + (0 if is_path else 1))).to(self.device)  # +1 是不带该参数（path 参数无空值头）
             elif v['type'].lower() == 'array':
                 if v['array_type'] == 'string':
                     format_key = is_format_param(k)
                     if format_key is not None:
-                        value_len = len(PARAM_CONFIG[format_key]) 
+                        value_len = len(PARAM_CONFIG[format_key])
                     else:
                         value_len = len(v['param_values']) if v['param_values'] else string_num
                     #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, value_len).to(self.device)
-                    self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, value_len + 1)).to(self.device)  # +1 是响应中的参数值
+                    # 输出维度：value_len 个真实值 + (非 path)1 个 <NONE>(不带该参数) + 1 个复用响应值
+                    none_head = 0 if is_path else 1
+                    self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, value_len + none_head + 1)).to(self.device)
                 elif v['array_type'] in ['integer', 'number']:
                     #self.param_actor_dict[k] = ContinueParamActor(state_action_param_dim).to(self.device)
                     self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2)).to(self.device)
                 elif v['array_type'] == 'boolean':
                     #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, 2).to(self.device)
-                    self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2 + 1)).to(self.device)  # +1 是不带该参数
+                    self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2 + (0 if is_path else 1))).to(self.device)  # +1 是不带该参数（path 参数无空值头）
                 else:
                     LOGGER.info('[-] {}, Unexpected array_type:{}'.format(k, v['array_type']))
                     continue
@@ -1328,6 +1351,7 @@ class SAPPO_Agent(nn.Module):
 
             for param_name in self.request_params_dict[action_id]:
                 p_info = self.param_dict[param_name]
+                is_path = param_name in self.path_only_params
 
                 # 参数嵌入 50维
                 if self.ab_type == 'sappo':
@@ -1342,17 +1366,26 @@ class SAPPO_Agent(nn.Module):
                     if array_type == 'string':
                         param_probs = self.param_actor_dict[param_name](param_actor_input)
                         param_value, param_log_prob = select_index(param_probs)
-                        try:
-                            format_key = is_format_param(param_name)
-                            if format_key is not None:
-                                value = [PARAM_CONFIG[format_key][int(param_value)]]
-                            elif len(self.param_dict[param_name].get('param_values', [])) > 0:
-                                value = [self.param_dict[param_name].get('param_values', [])[int(param_value)]]
-                            else:
-                                value = [self.string_list[int(param_value)]]
-                        except:
+                        idx = int(param_value)
+                        format_key = is_format_param(param_name)
+                        if format_key is not None:
+                            pool = PARAM_CONFIG[format_key]
+                        elif len(self.param_dict[param_name].get('param_values', [])) > 0:
+                            pool = self.param_dict[param_name].get('param_values', [])
+                        else:
+                            pool = self.string_list
+                        base_len = len(pool)
+                        if idx < base_len:
+                            value = [pool[idx]]
+                        elif idx == base_len and not is_path:
+                            value = [NONE_TOKEN]  # 不带该参数
+                        else:
+                            # 复用响应值；复用不到→带空值(['']，env_step 不再省略它)
                             if self.param_value_from_resp.get(param_name):
                                 value = [random.choice(list(self.param_value_from_resp.get(param_name)))]
+                            elif is_path:
+                                # path 的 string 数组：复用不到就回退随机非空串，绝不产生空路径段
+                                value = [random.choice(self.string_list)] if self.string_list else ['x']
                             else:
                                 value = ['']
                     elif array_type in ['integer', 'number']:
@@ -1369,7 +1402,10 @@ class SAPPO_Agent(nn.Module):
                         param_probs = self.param_actor_dict[param_name](param_actor_input)
                         param_value, param_log_prob = select_index(param_probs)
                         #value = ['true' if int(param_value) == 1 else 'false']
-                        if int(param_value) == 1:
+                        if is_path:
+                            # path 的 boolean 数组无空值头：0->true, 1->false
+                            bool_v = 'true' if int(param_value) == 0 else 'false'
+                        elif int(param_value) == 1:
                             bool_v = 'true'
                         elif int(param_value) == 2:
                             bool_v = 'false'
@@ -1380,7 +1416,10 @@ class SAPPO_Agent(nn.Module):
                     param_probs = self.param_actor_dict[param_name](param_actor_input)
                     param_value, param_log_prob = select_index(param_probs)
                     #value = 'true' if int(param_value) == 1 else 'false'
-                    if int(param_value) == 1:
+                    if is_path:
+                        # path 的 boolean 无空值头：0->true, 1->false
+                        value = 'true' if int(param_value) == 0 else 'false'
+                    elif int(param_value) == 1:
                         value = 'true'
                     elif int(param_value) == 2:
                         value = 'false'
@@ -1392,7 +1431,8 @@ class SAPPO_Agent(nn.Module):
                     try:
                         value = p_info['enum_list'][int(param_value)]
                     except:
-                        value = ''
+                        # path 的 enum 无空值头，兜底取第一个枚举值，绝不空
+                        value = p_info['enum_list'][0] if (is_path and p_info['enum_list']) else ''
                 elif param_type in ['integer', 'number']:
                     param_output = self.param_actor_dict[param_name](param_actor_input)
                     param_value, param_log_prob = select_int(param_output)
@@ -1406,17 +1446,26 @@ class SAPPO_Agent(nn.Module):
                 elif param_type == 'string':
                     param_probs = self.param_actor_dict[param_name](param_actor_input)
                     param_value, param_log_prob = select_index(param_probs)
-                    try:
-                        format_key = is_format_param(param_name)
-                        if format_key is not None:
-                            value = PARAM_CONFIG[format_key][int(param_value)]
-                        elif len(self.param_dict[param_name].get('param_values', [])) > 0:
-                            value = self.param_dict[param_name].get('param_values', [])[int(param_value)]
-                        else:
-                            value = self.string_list[int(param_value)]
-                    except:
+                    idx = int(param_value)
+                    format_key = is_format_param(param_name)
+                    if format_key is not None:
+                        pool = PARAM_CONFIG[format_key]
+                    elif len(self.param_dict[param_name].get('param_values', [])) > 0:
+                        pool = self.param_dict[param_name].get('param_values', [])
+                    else:
+                        pool = self.string_list
+                    base_len = len(pool)
+                    if idx < base_len:
+                        value = pool[idx]
+                    elif idx == base_len and not is_path:
+                        value = NONE_TOKEN  # 不带该参数
+                    else:
+                        # 复用响应值；复用不到→带空值(''，env_step 不再省略它)
                         if self.param_value_from_resp.get(param_name):
                             value = random.choice(list(self.param_value_from_resp.get(param_name)))
+                        elif is_path:
+                            # path 的 string：复用不到就回退随机非空串，绝不产生空路径段
+                            value = random.choice(self.string_list) if self.string_list else 'x'
                         else:
                             value = ''
                 param_dict[param_name] = value
@@ -1523,8 +1572,9 @@ class SAPPO_Agent(nn.Module):
                 LOGGER.info('[-] param_in error: {}'.format(e))
                 param_in = 'body'
 
-            # 不带该参数
-            if param_value in [[''], '', 0, [0]] and param_in != 'path':
+            # 不带该参数：仅显式哨兵 <NONE>（字符串）与数字 0 触发省略；
+            # 空串 '' / [''] 表示"带参数但值为空"，不再省略
+            if param_in != 'path' and param_value in (NONE_TOKEN, [NONE_TOKEN], 0, [0]):
                 continue
 
             if param_in == 'header':
@@ -1710,6 +1760,9 @@ if __name__ == '__main__':
     parser.add_argument("--ab_type", type=str, default='')
     parser.add_argument("--model_path", type=str, default='')
     parser.add_argument("--base_url", type=str, default='')
+    parser.add_argument("--llm_dict", type=str, default='',
+                        help='LLM 预设值字典文件（{操作: {参数名: [值列表]}}），可选。'
+                             '指定后 string 参数的取值池用字典中的语义值；不指定则维持现有逻辑。')
     parser.add_argument("--mode", type=str, default='', choices=['', 'train', 'eval'],
                         help='train=边测试边训练（在线 RL，DeepREST 式）；eval=仅评估+模糊测试。'
                              '缺省时按旧语义推断：传了 --model_path 为 eval，否则为 train。'
@@ -1724,6 +1777,7 @@ if __name__ == '__main__':
     ab_type = args.ab_type
     model_path = args.model_path
     base_url = args.base_url
+    llm_dict = args.llm_dict
     run_mode = args.mode or ('eval' if model_path else 'train')
 
 
@@ -1749,6 +1803,44 @@ if __name__ == '__main__':
     # 建图
     G, id_obj_map, request_params_dict, all_param_dict, string_list, request_body_type_dict = build_operation_dependency_graph(oas, embedding_model)
     view_graph(G)
+
+    # 可选：LLM 预设值字典（{操作: {参数名: [值列表]}}）——把语义值合并进 string 参数的取值池
+    # DeepREST 按 (操作, 参数名) 取值且不拆逗号；我们 actor 按参数名共享，故跨操作合并，
+    # 但需拆逗号拼接串并按参数名类型过滤，避免 GPT4All 幻觉值（如 createdAt 里出现 "p@ssword123"）
+    if llm_dict and os.path.exists(llm_dict):
+        try:
+            import re as _re
+            _date_re = _re.compile(r'^\d{4}-\d{2}-\d{2}')
+            with open(llm_dict, "r", encoding="utf-8") as f:
+                llm_data = json.load(f)
+            merged = 0
+            for _op_key, _params in llm_data.items():
+                for _pname, _vals in (_params or {}).items():
+                    if _pname not in all_param_dict or not isinstance(_vals, list):
+                        continue
+                    _t = all_param_dict[_pname].get('type', '').lower()
+                    _at = all_param_dict[_pname].get('array_type', '').lower()
+                    # 只对 string / array-of-string 生效（这些才用 param_values 作取值池）
+                    if _t != 'string' and not (_t == 'array' and _at == 'string'):
+                        continue
+                    # 拆逗号拼接串（"Album1, Album2, Album3" → 三个值），去空
+                    _clean = set()
+                    for _v in _vals:
+                        for _part in str(_v).split(','):
+                            _part = _part.strip()
+                            if _part:
+                                _clean.add(_part)
+                    # 日期型参数名（*At / *date / *time / created / updated 等）只保留 ISO 日期值
+                    _nl = _pname.lower()
+                    if ('date' in _nl or 'time' in _nl or _nl.endswith('at')
+                            or 'created' in _nl or 'updated' in _nl or 'published' in _nl):
+                        _clean = {v for v in _clean if _date_re.match(v)}
+                    _cur = set(all_param_dict[_pname].get('param_values') or [])
+                    all_param_dict[_pname]['param_values'] = list(_cur | _clean)
+                    merged += 1
+            LOGGER.info('llm_dict merged: {} params from {}'.format(merged, llm_dict))
+        except Exception as e:
+            LOGGER.info('[-] llm_dict load failed: {}'.format(e))
 
     # 获取动作嵌入
     if ab_type == 'gnn':
@@ -2302,21 +2394,22 @@ if __name__ == '__main__':
             LOGGER.info("[episode {}] explained_var: {:.6f}".format(episode, explained_var))
 
             # === 保存模型===
-            # 每 episode 保存一份 latest（供 Web 端随时取用/下载，文件名固定覆盖写）
+            # 每 episode 覆盖保存 latest（供 Web 端随时取用），另按需保存编号存档
+            # 磁盘治理：编号存档（每 20 episode 一个 80MB）默认关闭，仅当 STAR_REST_EPISODE_CKPTS=1 时启用
             torch.save({
                 "agent_state_dict": agent.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "episode": episode
             }, os.path.join(save_dir, "sappo_latest.pt"))
-            if episode % 20 == 0:
+            if os.environ.get("STAR_REST_EPISODE_CKPTS") == "1" and episode % 20 == 0:
                 ckpt_path = os.path.join(save_dir, f"sappo_ep{episode}.pt")
                 torch.save({
                     "agent_state_dict": agent.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),  
-                    "episode": episode                       
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "episode": episode
                 }, ckpt_path)
                 LOGGER.info(f"[episode {episode}] Checkpoint saved at {ckpt_path}")
-            
+
             episode += 1
 
         # === 保存最终模型===
