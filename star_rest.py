@@ -2046,20 +2046,54 @@ class SAPPO_Agent(nn.Module):
             return [NONE_TOKEN]
         return NONE_TOKEN
 
+    def _parse_reference_chain(self, resp_json):
+        """从 Jackson 反序列化错误消息提取被拒绝的字段：
+        '...(through reference chain: market.dto.CartItemDTO[\"_links\"])' → ['_links']。
+        这类错误虽是 5xx，但字段名被精确点名——是 spec↔服务端结构不匹配
+        （如 HATEOAS _links 对象数组，服务端 DTO 无此结构），可安全归因。"""
+        try:
+            text = json.dumps(resp_json, ensure_ascii=False)
+            return re.findall(r'\[\"([A-Za-z_][A-Za-z0-9_]*)\"\]', text)
+        except Exception:
+            return []
+
     def _diagnose_4xx(self, action_id, status_code, resp_json):
         """400 归因：先零成本的消息解析，连续 400 且消息不点名时做 ddmin 消融。
+        另处理 5xx 中 Jackson reference-chain 点名的字段（spec↔服务端结构不匹配）。
         判定写入 self.verdicts[(action_id, param_name)]，经 _biased_logits 影响后续采样；
         诊断请求不产生 PPO transition、不计覆盖、不进 bug 表。"""
         # 冷却检查
         last = self.diag_last_step.get(action_id, -10 ** 9)
         if self.diag_step_count - last < self._DIAG_COOLDOWN:
             return
+        if not self.request_params_dict.get(action_id):
+            return
+
+        # 0) 5xx 中的 Jackson 字段级拒绝：reference chain 精确点名 → 直接归因
+        #    （嵌套根字段 POISON 整棵子树；标量字段按 VALUE_BAD 处理——值格式错而非字段多余）
+        if status_code >= 500:
+            fields = self._parse_reference_chain(resp_json)
+            resolved = {}
+            for field_name in fields:
+                for p, info in self.request_params_dict[action_id].items():
+                    if info.get('in') != 'body':
+                        continue
+                    root = p.split('.')[0]
+                    if p == field_name:
+                        resolved.setdefault(p, 'VALUE_BAD')       # 标量字段：值格式错
+                    elif root == field_name and '.' in p:
+                        resolved.setdefault(p, 'POISONED')        # 嵌套子树：字段结构被服务端拒绝
+            if resolved:
+                for target, kind in resolved.items():
+                    self.verdicts[(action_id, target)] = {'type': kind}
+                self.diag_last_step[action_id] = self.diag_step_count
+                LOGGER.info('[diagnose] op {} Jackson 链归因: {}'.format(action_id, resolved))
+            return
+
         if status_code == 400:
             self.diag_400_run[action_id] = self.diag_400_run.get(action_id, 0) + 1
         else:
             self.diag_400_run[action_id] = 0
-            return
-        if not self.request_params_dict.get(action_id):
             return
 
         # 1) 消息点名归因（零成本）
