@@ -26,6 +26,7 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from torch.utils.tensorboard import SummaryWriter
 import logging
 from datetime import datetime
+import math
 from urllib.parse import urlparse
 import concurrent.futures
 import threading
@@ -89,7 +90,7 @@ def record_fuzzer_bug(source, item):
 
 
 def write_progress(start_time, max_time, attempted, agent, current=None, phase='eval',
-                   extra=None, cover_info=None, cover_error=None):
+                   extra=None, cover_info=None, cover_error=None, cover_4xx=None):
     """周期性把结构化进度写入 PROGRESS_FILE（Web 系统轮询读取），≥2s 节流，原子写；
     同时 ≥10s 写一次操作覆盖快照 COVERAGE_FILE。
     训练模式下 cover_info/cover_error 每 episode 会被 env_step 清零，因此训练循环维护
@@ -100,6 +101,8 @@ def write_progress(start_time, max_time, attempted, agent, current=None, phase='
     _progress_last_ts[0] = now
     ci = cover_info if cover_info is not None else agent.cover_info
     ce = cover_error if cover_error is not None else agent.cover_error
+    # Q3：4xx 计数（error_count = 4xx + 5xx，对齐基线口径；bug_count_5xx 口径不变）
+    c4 = cover_4xx if cover_4xx is not None else getattr(agent, 'cover_4xx', [0] * len(ci))
     data = {
         'phase': phase,
         'elapsed': round(now - start_time, 1),
@@ -132,7 +135,8 @@ def write_progress(start_time, max_time, attempted, agent, current=None, phase='
                     'method': api_info.get('method'),
                     'path': api_info.get('path'),
                     'success_count': ci[op_id] if op_id < len(ci) else 0,
-                    'error_count': ce[op_id] if op_id < len(ce) else 0,
+                    'error_count': (ce[op_id] if op_id < len(ce) else 0)
+                                   + (c4[op_id] if op_id < len(c4) else 0),
                 })
             tmp_path = COVERAGE_FILE + '.tmp'
             with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -266,6 +270,264 @@ def build_api_obj_from_oas(path, method, oas_doc):
     }
 
 
+# ---------- 嵌套参数（body 递归展开与组装，v3 设计 2026-12） ----------
+# 设计决策：拍平到叶子（dotted 名）+ 组装时还原嵌套结构；array[object] 固定单元素；
+# 深度上限防爆炸，$ref visited 防循环引用；urlencoded body 保持第一层拍平（无法表达嵌套）。
+MAX_NESTED_DEPTH = 4    # body 内嵌套层数上限（body 根为第 0 层，超出拍平为 string）
+ARRAY_SEG = '[]'        # dotted 名中以 [] 结尾的段表示"定长单元素数组"
+ROOT_ARRAY_PREFIX = 'bodyarray[]'   # 整个 body 是根级数组时的叶子名前缀
+
+
+def _resolve_schema(schema, components, visited=None):
+    """解析 $ref / allOf / anyOf / oneOf，返回等效 schema dict；解析失败返回 {}。
+    visited 防 components 循环引用；allOf 合并 properties+required；
+    anyOf/oneOf 取第一个 object 分支（保守策略）。"""
+    if not isinstance(schema, dict):
+        return {}
+    if visited is None:
+        visited = set()
+    if '$ref' in schema:
+        ref_name = schema['$ref'].split('/')[-1]
+        if ref_name in visited or ref_name not in components:
+            return {}
+        return _resolve_schema(components[ref_name], components, visited | {ref_name})
+    if 'allOf' in schema:
+        merged = {'properties': {}, 'required': []}
+        for sub in schema['allOf']:
+            sub = _resolve_schema(sub, components, visited)
+            merged['properties'].update(sub.get('properties', {}))
+            merged['required'].extend(r for r in sub.get('required', []) if r not in merged['required'])
+        for k in ('type', 'description', 'default'):
+            if k in schema:
+                merged[k] = schema[k]
+            elif any(k in _resolve_schema(s, components, visited) for s in schema['allOf']):
+                merged.setdefault(k, schema.get(k))
+        if not merged['required']:
+            merged.pop('required')
+        if not merged['properties']:
+            merged.pop('properties')
+        return merged
+    for comb in ('anyOf', 'oneOf'):
+        if comb in schema and isinstance(schema[comb], list) and schema[comb]:
+            for sub in schema[comb]:
+                sub = _resolve_schema(sub, components, visited)
+                if sub.get('type') == 'object' or 'properties' in sub:
+                    return sub
+            return _resolve_schema(schema[comb][0], components, visited)
+    return schema
+
+
+def _scalar_leaf_info(schema, components, visited=None):
+    """从叶子 schema 提取 (p_type, enum_list, array_type, default)。
+    非 scalar 类型（object/无类型）一律拍平为 string（与旧约定一致）。"""
+    schema = _resolve_schema(schema, components, visited)
+    if not schema:
+        return 'string', [], 'string', ''
+    if 'enum' in schema:
+        return 'enum', list(schema['enum']), 'string', schema.get('default', '')
+    p_type = schema.get('type') or 'string'
+    if p_type == 'array':
+        items = _resolve_schema(schema.get('items', {}), components, visited)
+        a_type = items.get('type', 'string')
+        if a_type not in ('string', 'integer', 'number', 'boolean'):
+            a_type = 'string'
+        return 'array', [], a_type, items.get('default', '')
+    if p_type not in ('string', 'integer', 'number', 'boolean'):
+        p_type = 'string'
+    return p_type, [], 'string', schema.get('default', '')
+
+
+def _register_leaf(out, name, p_type, enum_list, array_type, default, description, required=False, extra=None):
+    """登记一个叶子参数，字段与旧 request_params 条目完全一致（+required、可选 extra）。"""
+    # 整数启发式沿用旧逻辑：末段名以 id/Id/ID 结尾且无明确类型时视为 integer
+    if name.split('.')[-1].endswith(('id', 'Id', 'ID')):
+        if not p_type or p_type == 'string':
+            p_type = 'integer'
+    entry = {
+        'type': p_type or 'string',
+        'in': 'body',
+        'enum_list': enum_list,
+        'array_type': array_type,
+        'default': default,
+        'description': description,
+        'required': bool(required),
+    }
+    if extra:
+        entry.update(extra)
+    out[name] = entry
+
+
+def _expand_body_leaves(schema, components, out, prefix='', depth=0, visited=None,
+                        required=False, skip_top_level=None):
+    """把 body schema 递归展开到叶子，dotted 名登记进 out（value 与旧条目同构）。
+    - object：逐 property 递归（depth+1）
+    - array[object]：元素 object 进入 [] 段（定长单元素约定）；根级数组用 ROOT_ARRAY_PREFIX
+    - array[scalar]：登记为 type=array 的叶子（value 是 list，组装时原样写入）
+    - 超过 MAX_NESTED_DEPTH 或循环引用：拍平为 string（旧约定）
+    - skip_top_level：顶层与这些名字相同的字段整体跳过（path 参数优先，沿用旧规则）"""
+    if visited is None:
+        visited = set()
+    schema = _resolve_schema(schema, components, visited)
+    if not schema:
+        return
+    p_type = schema.get('type', '')
+
+    if 'properties' in schema or p_type == 'object':
+        if not schema.get('properties'):
+            # 无 properties 的 object（schema 未给出字段结构）：拍平为 string 叶子，
+            # 与旧约定一致——绝不能静默丢字段（gitlab commits 的 actions 即此形态）
+            if prefix:
+                _register_leaf(out, prefix, 'string', [], 'string', '', schema.get('description', ''), required)
+            return
+        if depth >= MAX_NESTED_DEPTH:
+            # 深度超限：整个子对象拍平为 string 叶子（值=JSON 串），与旧约定一致
+            if prefix:
+                _register_leaf(out, prefix, 'string', [], 'string', '', schema.get('description', ''), required)
+            return
+        req_set = set(schema.get('required', []))
+        for k, v in schema.get('properties', {}).items():
+            child_prefix = f"{prefix}.{k}" if prefix else k
+            if prefix == '' and skip_top_level and k in skip_top_level:
+                continue  # 顶层与 path 参数同名的字段：path 优先
+            _expand_body_leaves(v, components, out, child_prefix, depth + 1, visited,
+                                k in req_set, skip_top_level)
+        return
+
+    if p_type == 'array':
+        items = _resolve_schema(schema.get('items', {}), components, visited)
+        if 'properties' in items:
+            # 有字段结构的对象数组：进入 [] 段递归（定长单元素）
+            if depth >= MAX_NESTED_DEPTH:
+                if prefix:
+                    _register_leaf(out, prefix, 'string', [], 'string', '', schema.get('description', ''), required)
+                return
+            if prefix == '':
+                arr_prefix = ROOT_ARRAY_PREFIX      # 整个 body 是对象数组
+                extra = {'body_array_root': True}
+            else:
+                arr_prefix = prefix + ARRAY_SEG     # 嵌套级对象数组
+                extra = None
+            req_set = set(items.get('required', []))
+            for k, v in items.get('properties', {}).items():
+                if k in (skip_top_level or ()) and prefix == '':
+                    continue
+                _expand_body_leaves(v, components, out, f"{arr_prefix}.{k}", depth + 1, visited,
+                                    k in req_set, skip_top_level)
+            # extra 标记需要写到该组叶子：改写刚登记的条目
+            if extra:
+                for nm, e in out.items():
+                    if nm.startswith(arr_prefix + '.') or nm == arr_prefix:
+                        e.update(extra)
+            return
+        # 标量数组或无字段结构的对象数组（如 gitlab actions）：登记为标量数组叶子。
+        # 注意名字不带 [] 后缀——value 本身就是 list，组装时整体写入该键；
+        # [] 后缀保留给"需要下降进元素"的对象数组段，两种语义不冲突
+        a_type = items.get('type', 'string')
+        if a_type not in ('string', 'integer', 'number', 'boolean'):
+            a_type = 'string'
+        if prefix == '':
+            return  # 根级标量/无结构数组：由 get_op_params 的 bodyarray 分支按旧约定登记
+        _register_leaf(out, prefix, 'array', [], a_type,
+                       items.get('default', ''), schema.get('description', ''), required)
+        return
+
+    # 标量叶子
+    p_type2, enum2, arr2, def2 = _scalar_leaf_info(schema, components, visited)
+    if prefix == '':
+        return  # body 根不是 object/array（少见），无叶子可登记
+    _register_leaf(out, prefix, p_type2, enum2, arr2, def2,
+                   schema.get('description', ''), required)
+
+
+def _dotted_set(root, segs, value):
+    """按 dotted 段写入嵌套 dict/list；以 [] 结尾的段表示定长单元素数组（不存在则建 [{}]）。"""
+    cur = root
+    for i, seg in enumerate(segs):
+        last = (i == len(segs) - 1)
+        if seg.endswith(ARRAY_SEG):
+            key = seg[:-len(ARRAY_SEG)]
+            lst = cur.get(key)
+            if not isinstance(lst, list) or not lst:
+                lst = [{}]
+                cur[key] = lst
+            if not isinstance(lst[0], dict):
+                lst[0] = {}
+            cur = lst[0]
+        else:
+            if last:
+                cur[seg] = value
+            else:
+                nxt = cur.get(seg)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[seg] = nxt
+                cur = nxt
+
+
+def _prune_empty(obj):
+    """递归删掉空的 dict/list 子节点（子对象叶子全 <NONE> 时整体省略，避免发出 {}）。"""
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            v2 = _prune_empty(v)
+            if isinstance(v2, (dict, list)) and not v2:
+                continue
+            cleaned[k] = v2
+        return cleaned
+    if isinstance(obj, list):
+        cleaned = [_prune_empty(v) for v in obj]
+        return [v for v in cleaned if not (isinstance(v, (dict, list)) and not v)]
+    return obj
+
+
+def _assemble_body_param(entries):
+    """把 [(dotted 名, value)] 组装回嵌套 body dict。
+    <NONE>/[<NONE>]/0/[0] 的叶子省略；子对象叶子全空则整个子对象省略。"""
+    root = {}
+    for name, value in entries:
+        if value in (NONE_TOKEN, [NONE_TOKEN], 0, [0]):
+            continue
+        _dotted_set(root, name.split('.'), value)
+    return _prune_empty(root) or {}
+
+
+def _assemble_root_array_body(entries):
+    """根级对象数组的 body（bodyarray[].field...）：固定单元素，组装成 [ { ... } ]。"""
+    elem = {}
+    plen = len(ROOT_ARRAY_PREFIX) + 1  # 'bodyarray[].'
+    for name, value in entries:
+        if value in (NONE_TOKEN, [NONE_TOKEN], 0, [0]):
+            continue
+        rest = name[plen:] if name.startswith(ROOT_ARRAY_PREFIX + '.') else name
+        _dotted_set(elem, rest.split('.'), value)
+    pruned = _prune_empty(elem)
+    return [pruned] if pruned else []
+
+
+def _response_schema_keys(schema, components, out, prefix='', depth=0, visited=None):
+    """递归收集响应 schema 字段名进 out：完整 dotted 路径 + 每级叶子名。
+    （建 producer-consumer 边用：嵌套字段既能按全路径匹配，也保留旧的末段匹配。）"""
+    if visited is None:
+        visited = set()
+    schema = _resolve_schema(schema, components, visited)
+    if not schema or depth > MAX_NESTED_DEPTH:
+        return
+    p_type = schema.get('type', '')
+    if 'properties' in schema or p_type == 'object':
+        for k, v in schema.get('properties', {}).items():
+            full = f"{prefix}.{k}" if prefix else k
+            out.add(k)
+            out.add(full)
+            _response_schema_keys(v, components, out, full, depth + 1, visited)
+        return
+    if p_type == 'array':
+        _response_schema_keys(schema.get('items', {}), components, out, prefix, depth + 1, visited)
+    elif '$ref' in schema:
+        ref = schema['$ref'].split('/')[-1]
+        if ref in components and ref not in visited:
+            _response_schema_keys(components[ref], components, out, prefix, depth, visited | {ref})
+
+
 # 输入：api_obj，components
 # 输出：(request_params, request_param_set, response_param_set)
 def get_op_params(api_obj, components):
@@ -339,145 +601,67 @@ def get_op_params(api_obj, components):
 
     if body_param_schema:
         p_body_type = body_param_schema.get('type', '')
-        if p_body_type == 'array':
-            p_name = path.replace('/', '.') + '.' + method + '.' + 'bodyarray|' + body_p_name
-            p_in = 'body'
-            p_default = ''
-            p_description = api_obj.get('requestBody', {}).get('description', '')
-            try:
-                array_type = body_param_schema.get('items').get('type', 'string')
-                p_default = body_param_schema.get('items').get('default', '')
-            except:
-                array_type = 'string'
-                
-            request_params[p_name] = {
-                'type': 'array',
-                'in': p_in,
-                'enum_list': [],
-                'array_type': array_type,
-                'default': p_default,
-                'description': p_description
-            }
-            request_param_set.add(p_name)
+        # path 参数名集合：body 顶层与 path 同名的字段让位（沿用旧 path-priority 规则）
+        path_names = {n for n, e in request_params.items() if e.get('in') == 'path'}
+        # 展开前的键集合：展开后新增的键加入 request_param_set
+        pre_keys = set(request_params.keys())
 
-        elif p_body_type == 'object':
-            for k, v in body_param_schema.get('properties', {}).items():
-                p_name = k
-                p_in = 'body'
-                p_default = ''
-                p_description = v.get('description', '')
-                try:
-                    enum_list = []
-                    if 'enum' in v:
-                        p_type = 'enum'
-                        enum_list = v.get('enum')
-                    else:
-                        p_type = v.get('type')
-                        p_default = v.get('default', '')
-                except:
-                    p_type = 'string'
-                if p_type == 'object':
-                    p_type = 'string'
-                array_type = 'string'
-                try:
-                    if p_type == 'array':
-                        array_type = v.get("items").get('type', 'string')
-                        p_default = v.get("items").get('default', '')
-                except:
-                    array_type = 'string'
-                if array_type == 'object':
-                    array_type = 'string'
-
-                if p_name.endswith('id') or p_name.endswith('Id') or p_name.endswith('ID'):
-                    if not p_type or p_type == 'string':
-                        p_type = 'integer'
-
-                # path 优先：body 里与 path 参数同名的字段不覆盖 path 版本
-                if p_name in request_params and request_params[p_name].get('in') == 'path':
-                    continue
+        if request_body_type == 'urlencoded':
+            # urlencoded 无法表达嵌套：保持旧的"第一层拍平"逻辑（逐字段登记，object 拍平 string）
+            if p_body_type == 'object':
+                for k, v in body_param_schema.get('properties', {}).items():
+                    p_name = k
+                    if p_name in path_names:
+                        continue
+                    p_type2, enum2, arr2, def2 = _scalar_leaf_info(v, components)
+                    if p_type2 == 'object':
+                        p_type2 = 'string'
+                    _register_leaf(request_params, p_name, p_type2, enum2, arr2, def2,
+                                   v.get('description', ''))
+            elif p_body_type == 'array':
+                p_name = path.replace('/', '.') + '.' + method + '.' + 'bodyarray|' + body_p_name
+                _, _, arr2, def2 = _scalar_leaf_info(body_param_schema, components)
                 request_params[p_name] = {
-                    'type': p_type or 'string',
-                    'in': p_in,
-                    'enum_list': enum_list,
-                    'array_type': array_type,
-                    'default': p_default,
-                    'description': p_description
+                    'type': 'array', 'in': 'body', 'enum_list': [], 'array_type': arr2,
+                    'default': def2,
+                    'description': api_obj.get('requestBody', {}).get('description', ''),
                 }
-                request_param_set.add(p_name)
-
-        elif '$ref' in body_param_schema:
-            ref_name = body_param_schema.get('$ref').split("/")[-1]
-            if ref_name in components:
-                ref_schema = components[ref_name]
-                ref_type = ref_schema.get('type', '')
-                if ref_type == 'array':
-                    p_name = path.replace('/', '.') + '.' + method + '.' + 'bodyarray|' + body_p_name
-                    p_in = 'body'
-                    p_default = ''
-                    p_description = ref_schema.get('description', '')
-                    try:
-                        array_type = ref_schema.get('items').get('type', 'string')
-                        p_default = ref_schema.get('items').get('default', '')
-                    except:
-                        array_type = 'string'
-
-                    request_params[p_name] = {
-                        'type': 'array',
-                        'in': p_in,
-                        'enum_list': [],
-                        'array_type': array_type,
-                        'default': p_default,
-                        'description': p_description
-                    }
-                    request_param_set.add(p_name)
-
-                elif ref_type == 'object':
+            elif '$ref' in body_param_schema:
+                ref_schema = _resolve_schema(body_param_schema, components)
+                if ref_schema.get('type') == 'object':
                     for k, v in ref_schema.get('properties', {}).items():
-                        p_name = k
-                        p_in = 'body'
-                        p_default = ''
-                        p_description = v.get('description', '')
-                        try:
-                            enum_list = []
-                            if 'enum' in v:
-                                p_type = 'enum'
-                                enum_list = v.get('enum')
-                            else:
-                                p_type = v.get('type')
-                                p_default = v.get('default', '')
-                        except:
-                            p_type = 'string'
-                        if p_type == 'object':
-                            p_type = 'string'
-                        array_type = 'string'
-                        try:
-                            if p_type == 'array':
-                                array_type = v.get("items").get('type', 'string')
-                                p_default = v.get("items").get('default', '')
-                        except:
-                            array_type = 'string'
-                        if array_type == 'object':
-                            array_type = 'string'
-
-                        if p_name.endswith('id') or p_name.endswith('Id') or p_name.endswith('ID'):
-                            if not p_type or p_type == 'string':
-                                p_type = 'integer'
-
-                        # path 优先：body 里与 path 参数同名的字段不覆盖 path 版本
-                        if p_name in request_params and request_params[p_name].get('in') == 'path':
+                        if k in path_names:
                             continue
-                        request_params[p_name] = {
-                            'type': p_type or 'string',
-                            'in': p_in,
-                            'enum_list': enum_list,
-                            'array_type': array_type,
-                            'default': p_default,
-                            'description': p_description
-                        }
-                        request_param_set.add(p_name)
+                        p_type2, enum2, arr2, def2 = _scalar_leaf_info(v, components)
+                        if p_type2 == 'object':
+                            p_type2 = 'string'
+                        _register_leaf(request_params, k, p_type2, enum2, arr2, def2,
+                                       v.get('description', ''))
+        else:
+            # json body：递归展开到叶子（嵌套参数支持的核心路径）
+            if p_body_type == 'array':
+                items = _resolve_schema(body_param_schema.get('items', {}), components)
+                if 'properties' in items:
+                    # 根级对象数组（有字段结构）：叶子登记为 bodyarray[].field（固定单元素）
+                    _expand_body_leaves(body_param_schema, components, request_params, depth=0)
+                else:
+                    # 根级标量数组 / 无字段结构对象数组：沿用旧 bodyarray 命名（env_step 有专门分支）
+                    p_name = path.replace('/', '.') + '.' + method + '.' + 'bodyarray|' + body_p_name
+                    _, _, arr2, def2 = _scalar_leaf_info(body_param_schema, components)
+                    request_params[p_name] = {
+                        'type': 'array', 'in': 'body', 'enum_list': [], 'array_type': arr2,
+                        'default': def2,
+                        'description': api_obj.get('requestBody', {}).get('description', ''),
+                    }
+            elif p_body_type == 'object':
+                _expand_body_leaves(body_param_schema, components, request_params,
+                                    skip_top_level=path_names)
+            elif '$ref' in body_param_schema:
+                _expand_body_leaves(body_param_schema, components, request_params,
+                                    skip_top_level=path_names)
 
-
-    # response
+        request_param_set.update(set(request_params.keys()) - pre_keys)
+    # response：递归收集字段名（完整 dotted 路径 + 每级叶子名），嵌套结构建更准的依赖边
     success_res = api_obj.get('responses', {}).get('200', {})
     res_content = success_res.get('content', {})
     if res_content:
@@ -485,29 +669,7 @@ def get_op_params(api_obj, components):
         if not res_schema:
             res_schema = res_content.get('*/*', {}).get('schema')
         if res_schema:
-            if res_schema.get('type') == 'object':
-                for k in res_schema.get('properties', {}).keys():
-                    response_param_set.add(k)
-
-            else:
-                ref_name = ''
-                if res_schema.get('type') == 'array':
-                    if '$ref' in res_schema.get('items', {}):
-                        ref_name = res_schema.get('items', {}).get('$ref').split("/")[-1]
-                    else:
-                        if res_schema.get('items', {}).get('type') == 'object':
-                            for k in res_schema.get('items', {}).get('properties', {}).keys():
-                                response_param_set.add(k)
-
-                elif '$ref' in res_schema:
-                    ref_name = res_schema.get('$ref').split("/")[-1]
-
-                if ref_name in components:
-                    ref_schema = components[ref_name]
-                    ref_type = ref_schema.get('type', '')
-                    if ref_type == 'object':
-                        for k in ref_schema.get('properties', {}).keys():
-                            response_param_set.add(k)
+            _response_schema_keys(res_schema, components, response_param_set)
 
     return request_params, request_param_set, response_param_set, request_body_type
 
@@ -538,8 +700,9 @@ def encode_text_tokens(tokens, embedding_model, max_len, dim, fallback_std=0.01)
 
     # 检查是否全为 0
     if np.all(emb_stack == 0):
-        # 返回一个小的随机向量，避免全 0 嵌入
-        return np.random.normal(0, fallback_std, size=dim).astype(np.float32)
+        # 全 OOV/空输入：返回固定常向量（避免全 0 且确定——rollout 与 PPO 重算的
+        # param_embedding 必须逐位一致，随机回退会破坏 log_prob 复算）
+        return np.full(dim, 0.01, dtype=np.float32)
     
     # 否则返回平均
     return np.mean(emb_stack, axis=0).astype(np.float32)
@@ -755,12 +918,15 @@ def get_value_from_response(resp_json, result):
     for key in keys:
         if '=' not in key:
             continue
-        key_name = key.split('=')[0]
-        value = key.split('=')[1]
-        if '.' in key_name:
-            name = key_name.split('.')[-1]
-        else:
-            name = key_name
+        key_name, value = key.split('=', 1)  # split 限一次：值本身可能含 '='
+        # 全路径存储（数组索引 [n] 归一化为 []，与 dotted 参数名约定对齐，
+        # 嵌套叶子如 address.city / items[].sku 可按全路径复用响应值）
+        full_key = re.sub(r'\[\d+\]', '[]', key_name)
+        if full_key not in result:
+            result[full_key] = set()
+        result[full_key].add(value)
+        # 末段名存储（保持旧的裸名复用行为）
+        name = key_name.split('.')[-1]
         if name not in result:
             result[name] = set()
         result[name].add(value)
@@ -822,8 +988,12 @@ def get_json_embeddings(jsons, vocab, embedding_model, max_tokens=10000, embeddi
     all_token_lists = []
     for resp_json in jsons:
         tokens = flatten_json_keys(resp_json)
-        tokens = [t.lower() for t in tokens if isinstance(t, str)]
-        all_token_lists.append(tokens)
+        # dotted 名（address.city / items[].sku）拆成子词，让 GloVe 能命中各段
+        subtokens = []
+        for t in tokens:
+            if isinstance(t, str):
+                subtokens.extend(seg for seg in t.lower().split('.') if seg)
+        all_token_lists.append(subtokens)
 
     # === 转换成索引序列 ===
     token_ids_batch = [text_to_ids(tokens, vocab, max_tokens) for tokens in all_token_lists]
@@ -1064,7 +1234,9 @@ def select_int(param_output, max_action_value=10):
     action_discrete = torch.round(action_continuous)
     # 将离散动作限制在动作空间范围内，确保动作在 [0, max_action_value] 范围内
     action_discrete = torch.clamp(action_discrete, min=0, max=max_action_value)
-    return action_discrete, log_prob
+    # 返回 (连续值, 离散值, log_prob)：log_prob 记在连续值上，PPO 重算必须用同一连续值
+    # （旧版存储离散值导致重算 log_prob 与采样时不一致——ratio 系统性偏差）
+    return action_continuous, action_discrete, log_prob
 
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
@@ -1120,6 +1292,21 @@ def is_format_param(param_name):
     if 'file' in param_name.lower() or 'path' in param_name.lower():
         return 'filepath'
     return None
+
+
+def resolve_param_pool(param_name, p_info, param_dict, string_list):
+    """解析参数的取值池（actor 输出维度与生成期取值必须用同一函数，否则索引错位）。
+    优先级：格式化参数专用池 → 自身 param_values → dotted 名回退末段名的池（嵌套叶子
+    的值池通常为空，回退到同名裸字段的池，决策 #4）→ 全局 string_list。"""
+    format_key = is_format_param(param_name)
+    if format_key is not None:
+        return PARAM_CONFIG[format_key]
+    pool = (p_info or {}).get('param_values') or []
+    if not pool and '.' in param_name:
+        pool = (param_dict.get(param_name.split('.')[-1]) or {}).get('param_values') or []
+    if not pool:
+        pool = string_list
+    return pool
 
 
 class SAPPO_Agent(nn.Module):
@@ -1188,11 +1375,8 @@ class SAPPO_Agent(nn.Module):
         for k, v in self.param_dict.items():
             is_path = k in self.path_only_params  # path 参数：enum/boolean 不加空值头，string 保留复用头
             if v['type'].lower() == 'string':
-                format_key = is_format_param(k)
-                if format_key is not None:
-                    value_len = len(PARAM_CONFIG[format_key])
-                else:
-                    value_len = len(v['param_values']) if len(v['param_values']) > 0 else string_num
+                # 取值池与生成期同源（resolve_param_pool：格式化池→自身池→末段名回退→全局池）
+                value_len = len(resolve_param_pool(k, v, self.param_dict, string_list))
                 #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, value_len).to(self.device)
                 # 输出维度：value_len 个真实值 + (非 path)1 个 <NONE>(不带该参数) + 1 个复用响应值
                 none_head = 0 if is_path else 1
@@ -1208,11 +1392,7 @@ class SAPPO_Agent(nn.Module):
                 self.param_actor_dict[k] = layer_init(nn.Linear(state_action_param_dim, 2 + (0 if is_path else 1))).to(self.device)  # +1 是不带该参数（path 参数无空值头）
             elif v['type'].lower() == 'array':
                 if v['array_type'] == 'string':
-                    format_key = is_format_param(k)
-                    if format_key is not None:
-                        value_len = len(PARAM_CONFIG[format_key])
-                    else:
-                        value_len = len(v['param_values']) if v['param_values'] else string_num
+                    value_len = len(resolve_param_pool(k, v, self.param_dict, string_list))
                     #self.param_actor_dict[k] = DiscreteParamActor(state_action_param_dim, value_len).to(self.device)
                     # 输出维度：value_len 个真实值 + (非 path)1 个 <NONE>(不带该参数) + 1 个复用响应值
                     none_head = 0 if is_path else 1
@@ -1233,12 +1413,104 @@ class SAPPO_Agent(nn.Module):
         self.episode_len = episode_len
 
         # env
-        self.spisodic_return = 0
+        self.episodic_return = 0
         self.episodic_length = 0
         self.cover_info = [0] * len(self.h_nodes)
-        self.cover_error = [0] * len(self.h_nodes)
+        self.cover_error = [0] * len(self.h_nodes)   # 仅 5xx（bug_count_5xx 口径不变）
+        self.cover_4xx = [0] * len(self.h_nodes)     # Q3：4xx 也计数（coverage.json error_count = 4xx+5xx）
 
         self.param_value_from_resp = {}
+
+        # ---- Q1 缺陷判定表（环境侧知识，per-(操作,字段)，不入 checkpoint）----
+        # verdict: {'type': 'POISONED'|'VALUE_BAD'|'REQUIRED_MISSING'}
+        self.verdicts = {}
+        self.diag_400_run = {}        # action_id -> 连续 400 计数（非 400 归零）
+        self.diag_last_step = {}      # action_id -> 上次诊断时的全局步数（冷却用）
+        self.diag_step_count = 0      # 全局步数计数
+        self.last_params_by_op = {}   # action_id -> 最近一次生成的参数字典（诊断基线复放）
+        self._DIAG_REPEAT_400 = 3     # 连续 400 触发消融诊断的阈值
+        self._DIAG_COOLDOWN = 50      # 诊断后冷却步数
+
+        # ---- Q2-B 复用门控：per-param 标量 logit，初始 +1（先验偏复用，可被 PPO 学回）----
+        self.gate_index = {p: i for i, p in enumerate(self.param_dict)}
+        self.gate_logits = nn.Parameter(torch.ones(len(self.param_dict)))
+
+    # ---- Q1/Q2 辅助方法（rollout 与 batch 重算两条路径必须共用，保证 PPO 一致）----
+
+    def _matched_pool(self, param_name):
+        """名字匹配的历史响应值池：全路径优先（get_value_from_response 已双存储），末段回退。"""
+        pool = self.param_value_from_resp.get(param_name)
+        if not pool and '.' in param_name:
+            pool = self.param_value_from_resp.get(param_name.split('.')[-1])
+        return pool or None
+
+    def _verdict(self, action_id, param_name):
+        return self.verdicts.get((action_id, param_name))
+
+    def _verdict_gate_bias(self, action_id, param_name):
+        """判定对复用门控的偏置：POISONED 压制复用；VALUE_BAD/REQUIRED_MISSING 鼓励复用。"""
+        v = self._verdict(action_id, param_name)
+        if v is None:
+            return 0.0
+        return {'POISONED': -3.0, 'VALUE_BAD': 3.0, 'REQUIRED_MISSING': 3.0}.get(v.get('type'), 0.0)
+
+    def _biased_logits(self, action_id, param_name, p_info, raw_logits):
+        """Q1：按判定表给参数头 logit 加偏置。rollout 与 batch 重算都必须走这里——
+        偏置是策略分布的一部分，只改采样不改重算会破坏 PPO ratio 的 on-policy 性质。
+        按 (action_id, param_name) 查表施加而非烘进共享 actor 权重：同名参数 actor
+        跨操作共享，verdict 是操作粒度的，烘焙会跨操作泄漏。"""
+        v = self._verdict(action_id, param_name)
+        if v is None:
+            return raw_logits
+        vt = v.get('type')
+        bias = torch.zeros_like(raw_logits)
+        is_path = param_name in self.path_only_params
+        pt = (p_info.get('type') or 'string').lower()
+        if pt in ('integer', 'number'):
+            # 高斯头 [mean, log_std]：借既有约定近似施加（0=省略、10=复用响应值）
+            if vt == 'POISONED':
+                bias[0] = -8.0    # mean 偏小 → softplus→≈0 → int==0 → 省略
+            elif vt == 'VALUE_BAD':
+                bias[0] = 10.0    # mean≈10 → int==10 命中"复用响应值"约定
+            elif vt == 'REQUIRED_MISSING':
+                bias[0] = 5.0     # 远离 0，必须带值
+            return raw_logits + bias
+        # 离散头布局：[pool..., (NONE)(非path), (复用)(string/array-string)]
+        size = int(raw_logits.shape[-1])
+        if pt == 'enum':
+            pool_len = len(p_info.get('enum_list') or [])
+        elif pt == 'boolean':
+            pool_len = 2
+        else:  # string / array（标量数组）
+            pool_len = size - 1 - (0 if is_path else 1)
+        if not is_path and vt == 'POISONED' and pool_len < size:
+            bias[pool_len] = 8.0            # NONE 头
+        elif not is_path and vt == 'REQUIRED_MISSING' and pool_len < size:
+            bias[pool_len] = -8.0           # 压低省略
+        elif vt == 'VALUE_BAD' and pt in ('string', 'array') and size - 1 >= 0:
+            bias[size - 1] = 3.0            # 复用头（string/array-string 独有）
+        return raw_logits + bias
+
+    def _convert_matched(self, raw, p_info):
+        """把匹配到的响应字符串值按参数类型转换；失败返回 None（回退生成路径）。"""
+        try:
+            pt = (p_info.get('type') or 'string').lower()
+            if pt == 'integer':
+                return int(str(raw).strip())
+            if pt == 'number':
+                return float(str(raw).strip())
+            if pt == 'boolean':
+                return 'true' if str(raw).strip().lower() in ('true', '1', 'yes') else 'false'
+            if pt == 'array':
+                at = (p_info.get('array_type') or 'string').lower()
+                if at == 'integer':
+                    return [int(str(raw).strip())]
+                if at == 'number':
+                    return [float(str(raw).strip())]
+                return [str(raw)]
+            return str(raw)
+        except Exception:
+            return None
 
 
     # history = [(node_id, param_embedding, resp_embedding, is_success_flag), ...]
@@ -1361,19 +1633,59 @@ class SAPPO_Agent(nn.Module):
                 param_actor_input = torch.cat([hidden, action_embedding, param_embedding])
 
                 param_type = p_info['type'].lower()
+                matched = self._matched_pool(param_name)
+                verdict = self._verdict(action_id, param_name)
+
+                # ---- Q2-A：path 参数确定性复用（机制保证精确标识符；不入 out_param_info
+                #      → param_masks=0 → 不参与 PPO loss，logp 恒 0、ratio 恒 1 无梯度）----
+                if is_path and matched:
+                    value = self._convert_matched(random.choice(list(matched)), p_info)
+                    if value is not None:
+                        param_dict[param_name] = value
+                        # mechanical 条目：logp 恒 0 常数 → ratio 恒 1 无梯度；入表是为了
+                        # batch 重算时 step_param_dict 完整（param_embedding 依赖已生成参数）
+                        out_param_info[param_name] = {
+                            'value': torch.tensor(0.0), 'logp': torch.tensor(0.0),
+                            'value_in_param': value, 'mechanical': True}
+                        continue
+
+                # ---- Q2-B：非 path 参数的两阶段复用门控（匹配池非空且未判 POISONED）----
+                gate_gen_logp = 0.0
+                gate_active = False
+                if (not is_path) and matched and not (verdict and verdict.get('type') == 'POISONED'):
+                    gate_active = True
+                    gate_logit = self.gate_logits[self.gate_index[param_name]] \
+                        + self._verdict_gate_bias(action_id, param_name)
+                    reuse_prob = float(torch.sigmoid(gate_logit))
+                    if random.random() < reuse_prob:
+                        # 复用：logp = logσ(g) − log|M|（池内均匀选择与策略权重无关，
+                        # 重算时用快照的 |M|，与 rollout 一致）
+                        value = self._convert_matched(random.choice(list(matched)), p_info)
+                        if value is not None:
+                            logp = math.log(max(reuse_prob, 1e-9)) - math.log(len(matched))
+                            param_dict[param_name] = value
+                            out_param_info[param_name] = {
+                                'value': torch.tensor(0.0), 'logp': torch.tensor(logp),
+                                'value_in_param': value, 'gate': True, 'choice': 'reuse',
+                                'pool_size': len(matched)}
+                            continue
+                    else:
+                        gate_gen_logp = math.log(max(1.0 - reuse_prob, 1e-9))
+
+                # ---- 生成路径：actor + Q1 判定偏置（rollout 与重算共用 _biased_logits）----
+                raw_logits = self.param_actor_dict[param_name](param_actor_input)
+                biased = self._biased_logits(action_id, param_name, p_info, raw_logits)
+                if gate_active and param_type in ('string', 'array'):
+                    # 复用语义已归门控，生成分支屏蔽复用头（string/array 的复用头是最后索引）
+                    biased = biased.clone()
+                    biased[-1] = -1e9
                 if param_type == 'array':
                     array_type = p_info['array_type'].lower()
                     if array_type == 'string':
-                        param_probs = self.param_actor_dict[param_name](param_actor_input)
+                        param_probs = biased
                         param_value, param_log_prob = select_index(param_probs)
                         idx = int(param_value)
-                        format_key = is_format_param(param_name)
-                        if format_key is not None:
-                            pool = PARAM_CONFIG[format_key]
-                        elif len(self.param_dict[param_name].get('param_values', [])) > 0:
-                            pool = self.param_dict[param_name].get('param_values', [])
-                        else:
-                            pool = self.string_list
+                        pool = resolve_param_pool(param_name, p_info, self.param_dict, self.string_list)
                         base_len = len(pool)
                         if idx < base_len:
                             value = [pool[idx]]
@@ -1389,8 +1701,8 @@ class SAPPO_Agent(nn.Module):
                             else:
                                 value = ['']
                     elif array_type in ['integer', 'number']:
-                        param_output = self.param_actor_dict[param_name](param_actor_input)
-                        param_value, param_log_prob = select_int(param_output)
+                        param_output = biased
+                        param_cont, param_value, param_log_prob = select_int(param_output)
                         if int(param_value) == 10 and self.param_value_from_resp.get(param_name):
                             try:
                                 value = [int(random.choice(list(self.param_value_from_resp.get(param_name))))]
@@ -1399,7 +1711,7 @@ class SAPPO_Agent(nn.Module):
                         else:
                             value = [int(param_value)]
                     elif array_type == 'boolean':
-                        param_probs = self.param_actor_dict[param_name](param_actor_input)
+                        param_probs = biased
                         param_value, param_log_prob = select_index(param_probs)
                         #value = ['true' if int(param_value) == 1 else 'false']
                         if is_path:
@@ -1413,7 +1725,7 @@ class SAPPO_Agent(nn.Module):
                             bool_v = ''
                         value = [bool_v]
                 elif param_type == 'boolean':
-                    param_probs = self.param_actor_dict[param_name](param_actor_input)
+                    param_probs = biased
                     param_value, param_log_prob = select_index(param_probs)
                     #value = 'true' if int(param_value) == 1 else 'false'
                     if is_path:
@@ -1426,7 +1738,7 @@ class SAPPO_Agent(nn.Module):
                     else:
                         value = ''
                 elif param_type == 'enum':
-                    param_probs = self.param_actor_dict[param_name](param_actor_input)
+                    param_probs = biased
                     param_value, param_log_prob = select_index(param_probs)
                     try:
                         value = p_info['enum_list'][int(param_value)]
@@ -1434,8 +1746,8 @@ class SAPPO_Agent(nn.Module):
                         # path 的 enum 无空值头，兜底取第一个枚举值，绝不空
                         value = p_info['enum_list'][0] if (is_path and p_info['enum_list']) else ''
                 elif param_type in ['integer', 'number']:
-                    param_output = self.param_actor_dict[param_name](param_actor_input)
-                    param_value, param_log_prob = select_int(param_output)
+                    param_output = biased
+                    param_cont, param_value, param_log_prob = select_int(param_output)
                     if int(param_value) == 10 and self.param_value_from_resp.get(param_name):
                         try:
                             value = int(random.choice(list(self.param_value_from_resp.get(param_name))))
@@ -1444,16 +1756,10 @@ class SAPPO_Agent(nn.Module):
                     else:
                         value = int(param_value)
                 elif param_type == 'string':
-                    param_probs = self.param_actor_dict[param_name](param_actor_input)
+                    param_probs = biased
                     param_value, param_log_prob = select_index(param_probs)
                     idx = int(param_value)
-                    format_key = is_format_param(param_name)
-                    if format_key is not None:
-                        pool = PARAM_CONFIG[format_key]
-                    elif len(self.param_dict[param_name].get('param_values', [])) > 0:
-                        pool = self.param_dict[param_name].get('param_values', [])
-                    else:
-                        pool = self.string_list
+                    pool = resolve_param_pool(param_name, p_info, self.param_dict, self.string_list)
                     base_len = len(pool)
                     if idx < base_len:
                         value = pool[idx]
@@ -1469,11 +1775,16 @@ class SAPPO_Agent(nn.Module):
                         else:
                             value = ''
                 param_dict[param_name] = value
-                out_param_info[param_name] = {
-                    'value': param_value,
-                    'logp': param_log_prob,
+                # 高斯头的 'value' 存连续采样值（log_prob 的对象）；离散取值走 value_in_param
+                stored_value = param_cont if param_type in ('integer', 'number') else param_value
+                entry = {
+                    'value': stored_value,
+                    'logp': param_log_prob + gate_gen_logp,  # 门控"生成分支"的 logp 并入联合 logp
                     'value_in_param': value
                 }
+                if gate_active:
+                    entry.update({'gate': True, 'choice': 'gen', 'pool_size': len(matched)})
+                out_param_info[param_name] = entry
             return action, probs.log_prob(action), probs.entropy(), self.critic(hidden), lstm_state, param_dict, out_param_info
 
 
@@ -1498,7 +1809,10 @@ class SAPPO_Agent(nn.Module):
                 step_out_param_info = {}
 
                 for param_name in self.request_params_dict[action_id]:
-                    pi = param_info[i][param_name]
+                    pi = param_info[i].get(param_name)
+                    if pi is None:
+                        # Q2-A：机制决定取值的参数（path 确定性复用），无策略梯度，跳过重算
+                        continue
                     value_tensor = pi["value"]
 
                     p_info = self.param_dict[param_name]
@@ -1513,14 +1827,65 @@ class SAPPO_Agent(nn.Module):
                     param_type = p_info['type'].lower()
                     array_type = p_info['array_type'].lower()
 
+                    if pi.get('mechanical'):
+                        # Q2-A 机制决定取值的参数：logp 恒 0，仅供 param_embedding 完整
+                        step_param_dict[param_name] = pi["value_in_param"]
+                        step_out_param_info[param_name] = {
+                            'value': pi["value"], 'logp': torch.tensor(0.0),
+                            'value_in_param': pi["value_in_param"]}
+                        continue
+
+                    if pi.get('gate'):
+                        # Q2-B 门控参数：重算 = 门控项 (+ 生成分支的 actor 项)
+                        g_logit = self.gate_logits[self.gate_index[param_name]] \
+                            + self._verdict_gate_bias(action_id, param_name)
+                        reuse_prob = torch.sigmoid(g_logit)
+                        if pi.get('choice') == 'reuse':
+                            # 池内均匀选择与策略无关，用快照 |M|
+                            log_prob = torch.log(reuse_prob.clamp_min(1e-9)) - math.log(pi['pool_size'])
+                            step_param_dict[param_name] = pi["value_in_param"]
+                            step_out_param_info[param_name] = {
+                                'value': value_tensor, 'logp': log_prob,
+                                'value_in_param': pi["value_in_param"]}
+                            continue
+                        # choice == 'gen'：actor 项按 rollout 时的状态计算（复用头屏蔽 + 判定偏置），
+                        # 再叠加门控"生成分支" logp
+                        raw_logits = self.param_actor_dict[param_name](param_actor_input)
+                        logits = self._biased_logits(action_id, param_name, p_info, raw_logits)
+                        if param_type in ('string', 'array'):
+                            logits = logits.clone()
+                            logits[-1] = -1e9
+                        if param_type in ["boolean", "enum", "string"] or (param_type == "array" and array_type in ["string", "boolean"]):
+                            dist = torch.distributions.Categorical(F.softmax(logits, dim=-1))
+                            actor_logp = dist.log_prob(value_tensor)
+                        elif param_type in ["integer", "number"] or (param_type == "array" and array_type in ["integer", "number"]):
+                            mean, log_std = torch.chunk(logits, 2, dim=-1)
+                            log_std = torch.clamp(log_std, -20, 2)
+                            std = torch.exp(log_std) + 1e-6
+                            mean = torch.clamp(mean, -50, 50)
+                            mean = torch.nn.functional.softplus(mean).squeeze(-1)
+                            dist = torch.distributions.Normal(mean, std)
+                            actor_logp = dist.log_prob(value_tensor)
+                        else:
+                            actor_logp = torch.tensor(0.0)
+                        log_prob = torch.log((1 - reuse_prob).clamp_min(1e-9)) + actor_logp
+                        step_param_dict[param_name] = pi["value_in_param"]
+                        step_out_param_info[param_name] = {
+                            'value': value_tensor, 'logp': log_prob,
+                            'value_in_param': pi["value_in_param"]}
+                        continue
+
+                    # 非门控参数：actor logit 必须经过与 rollout 相同的判定偏置（PPO on-policy 一致性）
+                    raw_logits = self.param_actor_dict[param_name](param_actor_input)
+                    logits = self._biased_logits(action_id, param_name, p_info, raw_logits)
+
                     if param_type in ["boolean", "enum", "string"] or (param_type == "array" and array_type in ["string", "boolean"]):
-                        logits = self.param_actor_dict[param_name](param_actor_input)
                         action_probs = F.softmax(logits, dim=-1) 
                         dist = torch.distributions.Categorical(action_probs)
                         log_prob = dist.log_prob(value_tensor)
 
                     elif param_type in ["integer", "number"] or (param_type == "array" and array_type in ["integer", "number"]):
-                        param_output = self.param_actor_dict[param_name](param_actor_input)
+                        param_output = logits
                         mean, log_std = torch.chunk(param_output, 2, dim=-1)
                         log_std = torch.clamp(log_std, -20, 2)
                         std = torch.exp(log_std) + 1e-6
@@ -1547,7 +1912,9 @@ class SAPPO_Agent(nn.Module):
         param_name : param_value
     }
     '''
-    def env_step(self, action_id, param_dict, eval_mode=False):
+    def _send_request(self, action_id, param_dict):
+        """构造并发送 HTTP 请求（env_step 主请求与 Q1 诊断变体共用）。
+        返回 (status_code, resp_json, response, url)；网络异常时 status_code=400。"""
         global MAIN_URL
 
         api_info = self.id_obj_map[action_id]
@@ -1556,7 +1923,6 @@ class SAPPO_Agent(nn.Module):
         method = api_info['method'].lower()
         url = MAIN_URL.strip('/') + path
 
-
         # 解析参数
         header_param = {}
         query_param = {}
@@ -1564,6 +1930,8 @@ class SAPPO_Agent(nn.Module):
         body_param = {}
 
         have_body_array = False
+        body_array_root = False       # 整个 body 是根级对象数组（bodyarray[].field 叶子）
+        body_entries = []             # (dotted 名, value)：组装时还原嵌套结构
 
         for param_name, param_value in param_dict.items():
             try:
@@ -1584,12 +1952,25 @@ class SAPPO_Agent(nn.Module):
             elif param_in == 'path':
                 path_param[param_name] = param_value
             elif param_in == 'body':
-                if not have_body_array:
+                if self.request_params_dict[action_id].get(param_name, {}).get('body_array_root'):
+                    # 根级对象数组的叶子：统一交给组装器还原 [ {...} ]
+                    body_array_root = True
+                    body_entries.append((param_name, param_value))
+                elif not have_body_array:
                     if '.bodyarray' in param_name:
+                        # 根级标量数组：value 本身就是整个 body（旧约定不变）
                         body_param = param_value
                         have_body_array = True
                     else:
-                        body_param[param_name] = param_value
+                        # dotted 叶子（顶层无点号的叶子组装后仍是平 dict，兼容 urlencoded）
+                        body_entries.append((param_name, param_value))
+
+        # 组装 body：dotted 叶子 → 嵌套结构；子对象叶子全 NONE 则整体省略（_prune_empty）
+        if body_entries and not have_body_array:
+            if body_array_root:
+                body_param = _assemble_root_array_body(body_entries)
+            else:
+                body_param = _assemble_body_param(body_entries)
 
         for param_name, param_value in path_param.items():
             url = url.replace('{' + param_name + '}', str(param_value))
@@ -1610,24 +1991,184 @@ class SAPPO_Agent(nn.Module):
                 resp_json = response.json()
             except:
                 resp_json = {}
-
-            # 收集响应参数值
-            get_value_from_response(resp_json, self.param_value_from_resp)
-
         except Exception as e:
-            LOGGER.info('[-] env_step except: {}, url:{}'.format(e, url))
+            LOGGER.info('[-] send_request except: {}, url:{}'.format(e, url))
             status_code = 400
             resp_json = {}
             response = None
+        return status_code, resp_json, response, url
+
+    # ---- Q1 缺陷归因（消息解析 + ddmin 消融；诊断在 env_step 内同步完成，对 PPO 完全透明）----
+
+    def _parse_field_messages(self, resp_json):
+        """从 4xx 响应体提取 (字段名, 判定类型)。支持 bean-validation 的 'field - reason' 格式；
+        'must not be null/blank' → REQUIRED_MISSING，其余 → VALUE_BAD。"""
+        out = []
+        texts = []
+
+        def walk(o):
+            if isinstance(o, dict):
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+            elif isinstance(o, str):
+                texts.append(o)
+
+        walk(resp_json)
+        for t in texts:
+            for m in re.finditer(r'([A-Za-z_][A-Za-z0-9_]{1,40})\s+-\s+(.{5,120})', t):
+                field, reason = m.group(1), m.group(2)
+                if re.search(r'must not be (null|blank|empty)', reason, re.I):
+                    out.append((field, 'REQUIRED_MISSING'))
+                else:
+                    out.append((field, 'VALUE_BAD'))
+        return out
+
+    def _match_body_param(self, action_id, field_name):
+        """把消息里的字段名映射到该操作的 body 参数（精确匹配，其次 dotted 叶子末段）。"""
+        params = self.request_params_dict.get(action_id, {})
+        if field_name in params and params[field_name].get('in') == 'body':
+            return field_name
+        for p, info in params.items():
+            if info.get('in') == 'body' and '.' in p and p.split('.')[-1] == field_name:
+                return p
+        return None
+
+    def _omit_token(self, param_name):
+        """该字段的"省略"哨兵：整数类用 0，其余用 <NONE>（env_step 的省略判定对二者都生效）。"""
+        p_info = self.param_dict.get(param_name, {})
+        pt = (p_info.get('type') or 'string').lower()
+        if pt in ('integer', 'number'):
+            return 0
+        if pt == 'array':
+            return [NONE_TOKEN]
+        return NONE_TOKEN
+
+    def _diagnose_4xx(self, action_id, status_code, resp_json):
+        """400 归因：先零成本的消息解析，连续 400 且消息不点名时做 ddmin 消融。
+        判定写入 self.verdicts[(action_id, param_name)]，经 _biased_logits 影响后续采样；
+        诊断请求不产生 PPO transition、不计覆盖、不进 bug 表。"""
+        # 冷却检查
+        last = self.diag_last_step.get(action_id, -10 ** 9)
+        if self.diag_step_count - last < self._DIAG_COOLDOWN:
+            return
+        if status_code == 400:
+            self.diag_400_run[action_id] = self.diag_400_run.get(action_id, 0) + 1
+        else:
+            self.diag_400_run[action_id] = 0
+            return
+        if not self.request_params_dict.get(action_id):
+            return
+
+        # 1) 消息点名归因（零成本）
+        named = self._parse_field_messages(resp_json)
+        resolved = {}
+        for field_name, kind in named:
+            target = self._match_body_param(action_id, field_name)
+            if target and target not in resolved:
+                resolved[target] = kind
+        if resolved:
+            for target, kind in resolved.items():
+                self.verdicts[(action_id, target)] = {'type': kind}
+            self.diag_last_step[action_id] = self.diag_step_count
+            LOGGER.info('[diagnose] op {} 消息归因: {}'.format(action_id, resolved))
+            return
+
+        # 2) 消融诊断：连续 400 且消息不点名（未知字段拒绝类，如 blog albums）
+        if self.diag_400_run[action_id] < self._DIAG_REPEAT_400:
+            return
+        last_params = self.last_params_by_op.get(action_id) or {}
+        body_entries = [(p, v) for p, v in last_params.items()
+                        if self.request_params_dict[action_id].get(p, {}).get('in') == 'body'
+                        and v not in (NONE_TOKEN, [NONE_TOKEN], 0, [0])]
+        if len(body_entries) < 2:
+            self.diag_last_step[action_id] = self.diag_step_count
+            return  # 单字段 400 无消融空间（消息归因也失败），冷却后重试
+
+        present = [p for p, _ in body_entries]
+        base_map = dict(body_entries)
+
+        def test_config(omit_set):
+            """发送"omit_set 中的字段被省略"的变体，返回状态码。"""
+            variant = dict(base_map)
+            for f in omit_set:
+                variant[f] = self._omit_token(f)
+            full = dict(last_params)
+            full.update(variant)
+            st, _, _, _ = self._send_request(action_id, full)
+            return st
+
+        # 基线复放确认（防瞬时状态污染判定）
+        if test_config(set()) != 400:
+            self.diag_400_run[action_id] = 0
+            return
+
+        poisoned = self._ddmin_poison_fields(present, test_config)
+        for f in poisoned:
+            self.verdicts[(action_id, f)] = {'type': 'POISONED'}
+        self.diag_last_step[action_id] = self.diag_step_count
+        self.diag_400_run[action_id] = 0
+        if poisoned:
+            LOGGER.info('[diagnose] op {} 消融定位毒字段: {}'.format(action_id, sorted(poisoned)))
+
+    def _ddmin_poison_fields(self, present, test_config):
+        """定位毒字段：先验证"全部省略"可行（works = 状态非 400，即反序列化通过），
+        再逐字段加回、仍可行则该字段非毒。收敛到的省略集 = 每个成员单独致 400 的
+        最小毒字段集。语义是"毒字段的存在本身导致 400"（值无关），对任意取值稳定。"""
+        def works(omit_set):
+            return test_config(omit_set) != 400
+
+        # 全省略仍 400：400 不是未知字段拒绝引起（如必填校验），消融无法归因，放弃
+        if not works(set(present)):
+            return set()
+
+        found = set(present)
+        changed = True
+        while changed and found:
+            changed = False
+            for f in sorted(found):
+                smaller = found - {f}
+                if works(smaller):
+                    found = smaller   # 该字段加回后仍可行 → 非毒，从省略集移出
+                    changed = True
+                    break
+        return found
+
+
+    def env_step(self, action_id, param_dict, eval_mode=False):
+        api_info = self.id_obj_map[action_id]
+        method = api_info['method'].lower()
+        path = api_info['path']
+
+        status_code, resp_json, response, url = self._send_request(action_id, param_dict)
+        self.diag_step_count += 1
+        self.last_params_by_op[action_id] = dict(param_dict)
+
+        try:
+            # 收集响应参数值（仅主请求；Q1 诊断变体不污染取值池）
+            get_value_from_response(resp_json, self.param_value_from_resp)
+        except Exception:
+            pass
 
         # Web 集成：暂存本次状态码供外层进度输出使用（不改返回值签名）
         self.last_status_code = status_code
 
         LOGGER.info('[env_step] action_id: {}, {} {} {}'.format(int(action_id), method, path, status_code))
 
+        # ---- Q1 缺陷归因：4xx 时更新判定表（消息解析 / 消融诊断），对 PPO 完全透明 ----
+        try:
+            self._diagnose_4xx(action_id, status_code, resp_json)
+        except Exception as e:
+            LOGGER.info('[-] diagnose error: {}'.format(e))
+
         is_already_covered = self.cover_info[action_id] > 0
         is_already_error = self.cover_error[action_id] > 0
         is_successful = status_code >= 200 and status_code < 300
+        if not is_successful and 400 <= status_code < 500:
+            # Q3：4xx 计入错误统计（对齐基线口径）；bug 统计口径不变，仍只有 5xx 入 bugs 表
+            self.cover_4xx[action_id] += 1
 
         # 计算参数嵌入
         param_embedding = get_json_embeddings([param_dict], self.vocab, self.embedding_layer)[0]
@@ -1722,6 +2263,7 @@ class SAPPO_Agent(nn.Module):
                 self.episodic_return = 0
                 self.cover_info = [0] * len(self.h_nodes)
                 self.cover_error = [0] * len(self.h_nodes)
+                self.cover_4xx = [0] * len(self.h_nodes)
         else:
             done = 0.0
         
@@ -1893,7 +2435,8 @@ if __name__ == '__main__':
     if run_mode == 'eval':
         # 加载模型
         checkpoint = torch.load(model_path, map_location=device)
-        agent.load_state_dict(checkpoint["agent_state_dict"])
+        # strict=False：复用门控 gate_logits 是新增参数，旧 checkpoint 缺失时保持先验初值
+        agent.load_state_dict(checkpoint["agent_state_dict"], strict=False)
         agent.eval()
 
         # start
@@ -1969,6 +2512,7 @@ if __name__ == '__main__':
         # Web 集成：跨 episode 的累计覆盖计数（agent.cover_info 每 episode 被 env_step 清零）
         train_cover_info = [0] * len(h_nodes)
         train_cover_error = [0] * len(h_nodes)
+        train_cover_4xx = [0] * len(h_nodes)
         # 最近一次 PPO 更新的指标（供 write_progress 展示；更新前为 None）
         last_pg_loss = None
         last_v_loss = None
@@ -2029,6 +2573,8 @@ if __name__ == '__main__':
                 if isinstance(sc, int):
                     if 200 <= sc < 300:
                         train_cover_info[action_id] += 1
+                    elif 400 <= sc < 500:
+                        train_cover_4xx[action_id] += 1
                     elif sc >= 500:
                         train_cover_error[action_id] += 1
                 api_info = agent.id_obj_map.get(action_id, {})
@@ -2040,6 +2586,7 @@ if __name__ == '__main__':
                                    'status_code': sc,
                                },
                                cover_info=train_cover_info, cover_error=train_cover_error,
+                               cover_4xx=train_cover_4xx,
                                extra={
                                    'episode': episode,
                                    'policy_loss': last_pg_loss,
