@@ -2048,14 +2048,27 @@ class SAPPO_Agent(nn.Module):
 
     def _parse_reference_chain(self, resp_json):
         """从 Jackson 反序列化错误消息提取被拒绝的字段：
-        '...(through reference chain: market.dto.CartItemDTO[\"_links\"])' → ['_links']。
+        '...(through reference chain: market.dto.CartItemDTO["_links"])' → ['_links']。
+        直接遍历 resp_json 的字符串值（requests 解析后反斜杠已去除），匹配 ["field"]。
         这类错误虽是 5xx，但字段名被精确点名——是 spec↔服务端结构不匹配
         （如 HATEOAS _links 对象数组，服务端 DTO 无此结构），可安全归因。"""
-        try:
-            text = json.dumps(resp_json, ensure_ascii=False)
-            return re.findall(r'\[\"([A-Za-z_][A-Za-z0-9_]*)\"\]', text)
-        except Exception:
-            return []
+        out = []
+        texts = []
+
+        def walk(o):
+            if isinstance(o, dict):
+                for v in o.values():
+                    walk(v)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v)
+            elif isinstance(o, str):
+                texts.append(o)
+
+        walk(resp_json)
+        for t in texts:
+            out.extend(re.findall(r'\["([A-Za-z_][A-Za-z0-9_]*)"\]', t))
+        return out
 
     def _diagnose_4xx(self, action_id, status_code, resp_json):
         """400 归因：先零成本的消息解析，连续 400 且消息不点名时做 ddmin 消融。
