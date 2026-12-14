@@ -2091,8 +2091,10 @@ class SAPPO_Agent(nn.Module):
                 for p, info in self.request_params_dict[action_id].items():
                     if info.get('in') != 'body':
                         continue
-                    root = p.split('.')[0]
-                    if p == field_name:
+                    # 根段与叶子名都要剥掉数组段后缀 '_links[].name' 的根是 '_links' 而非 '_links[]'
+                    root = p.split('.')[0].replace(ARRAY_SEG, '')
+                    base = p.replace(ARRAY_SEG, '')
+                    if p == field_name or base == field_name:
                         resolved.setdefault(p, 'VALUE_BAD')       # 标量字段：值格式错
                     elif root == field_name and '.' in p:
                         resolved.setdefault(p, 'POISONED')        # 嵌套子树：字段结构被服务端拒绝
