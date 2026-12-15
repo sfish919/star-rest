@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+tmp/
+resp_kv.json
+# 大文件：README 有下载与转换步骤
+glove.6B.50d.word2vec.txt
